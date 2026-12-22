@@ -180,4 +180,4 @@ python3 scripts/generate_wings.py "$icons/mantash.ico"
 
 早期界面的折峰资源单独保留：[单色 SVG](../assets/mantash-monochrome.svg)、[128px PNG](../assets/mantash-128.png)、[ICO](../assets/mantash.ico) 和 [ICNS](../assets/mantash.icns)。它们由 `python3 scripts/generate_logo.py` 生成，不是当前应用包的双翼图标。折峰的几何、颜色和一致性检查见[保留资源说明](brand-philosophy.md#折峰资源与复现)。
 
-生成图标不能证明打包、签名或安装后显示正常。早期原生窗口实拍、输入法与平台待验项见[验收记录](acceptance.md)。
+生成图标不能证明打包、签名或安装后显示正常。中英文预览的[原生渲染说明](acceptance.md#readme-原生截图)与[实机待验项](acceptance.md#尚未验收与剩余限制)分别记录。

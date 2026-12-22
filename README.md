@@ -8,6 +8,10 @@
 
 [![Checks](https://github.com/realmx/mantash/actions/workflows/ci.yml/badge.svg)](https://github.com/realmx/mantash/actions/workflows/ci.yml) [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
+![SSH 工作区：上方查看网关日志，下方管理 SFTP 文件，右侧显示系统资源和网络收发趋势](assets/screenshots/ssh-workspace.png)
+
+*SSH 工作区 · 黑夜主题，使用示例数据。* [查看分屏、编辑、上传与设置](#界面预览)
+
 ## 安装
 
 macOS 可用 Homebrew 安装；已安装最新版本时重复执行只会提示无需升级。更新使用 `brew upgrade --cask mantash`。
@@ -48,17 +52,23 @@ brew install realmx/taps/mantash --cask
 
 ## 界面预览
 
-以下五张是**早期界面的 macOS 原生窗口实拍**，使用当时的折峰标志和黑夜主题，不代表当前双翼标志与配色。拍摄使用隔离数据目录和真实回环 SSH/SFTP 服务，端口、临时路径和文件仅属于测试环境，不含生产凭据。窗口为 1280×800，图片保留 2× Retina 分辨率；拍摄构建与证据范围见[验收记录](docs/acceptance.md#readme-原生截图)。
+**本地分屏** · 左侧查看 Git 变更和测试输出，右侧同时跟踪前端开发服务器和后台任务。
 
-![本地终端：黑夜主题与混合分屏](assets/screenshots/local-workspace.png)
+![本地标签中左右分屏，右侧再分成上下两个终端，三个窗格分别显示当前目录](assets/screenshots/local-workspace.png)
 
-![SSH 文件工作区：黑夜主题与行内文件操作](assets/screenshots/ssh-workspace.png)
+**在线编辑** · 从上方工作区选中的 `gateway.toml` 打开编辑器，核对路径、编码和行号。
 
-![在线编辑：黑夜主题、行号、格式化与保存](assets/screenshots/ssh-editor.png)
+![远程配置文件编辑器，显示 UTF-8 编码、格式化、放弃草稿和保存按钮](assets/screenshots/ssh-editor.png)
 
-![上传核对：文件大小与覆盖选项](assets/screenshots/ssh-transfer.png)
+**批量上传** · 逐项核对文件名和大小，移除不需要的文件。默认不覆盖同名文件。
 
-![设置：分组开关、主题与语言选中态](assets/screenshots/settings-version.png)
+![六个待上传文件及各自大小，允许覆盖同名普通文件选项未勾选](assets/screenshots/ssh-transfer.png)
+
+**设置** · 分别调整界面与终端字号，在预览区查看字体效果。
+
+![黑夜主题和中文已选中，界面字号 14 px，终端使用 12 px Menlo 和 zsh](assets/screenshots/settings-version.png)
+
+以上图片由 macOS 上的原生 GPUI 界面离屏渲染，使用隔离的示例数据。点击图片可查看 2× 原图。[生成与核对说明](docs/acceptance.md#readme-原生截图)
 
 ## 开发与发布
 

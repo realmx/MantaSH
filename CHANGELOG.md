@@ -113,6 +113,47 @@ MantaSH 首个公开产品版本，包含：
 
 本区由提交前钩子按 Git 完整历史自动生成，随每次提交写入，覆盖到该提交的上一提交（最新一条在下次提交时补入）；包含普通提交、合并和文档更新，仅省略旧版 Actions 机器人的日志同步提交。日期为提交日期，正文保留原始说明，不代表对应版本已经发布或通过平台验收。
 
+### 2026-12-22
+
+- **feat(desktop): 重构原生终端工作台并合并 russh 0.65.1** · [e5846eb](https://github.com/realmx/MantaSH/commit/e5846eb59113ae7ba64e786e9fac4fa535ab474e)
+
+<details>
+<summary>完整提交说明</summary>
+
+```text
+用 GPUI 原生控件统一双翼主题、图标工具栏、快速跳转、专注模式和会话输入锁。标签按活动窗格更新，保留主机资料与地址身份。
+
+改进连接库和 SFTP 选择保护、远端资源图表与编辑交互，增加只读试用主机资料导入。修正 Windows 高 DPI 窗口还原及 x86 ConPTY 调用约定，补充跨平台 CI、布局验证和打包资源。
+
+合并 origin/dependabot/cargo/russh-0.65.1，保留 shared_library 本地兼容补丁并同步锁文件、依赖许可、变更摘要和手册。
+```
+
+</details>
+
+### 2026-11-13
+
+- **chore(deps): bump russh from 0.65.0 to 0.65.1** · [ba0c5df](https://github.com/realmx/MantaSH/commit/ba0c5df77e98298fddf5778c03e0963926557dff)
+
+<details>
+<summary>完整提交说明</summary>
+
+```text
+Bumps [russh](https://github.com/warp-tech/russh) from 0.65.0 to 0.65.1.
+- [Release notes](https://github.com/warp-tech/russh/releases)
+- [Commits](https://github.com/warp-tech/russh/compare/v0.65.0...v0.65.1)
+
+---
+updated-dependencies:
+- dependency-name: russh
+  dependency-version: 0.65.1
+  dependency-type: direct:production
+...
+
+Signed-off-by: dependabot[bot] <support@github.com>
+```
+
+</details>
+
 ### 2026-11-12
 
 - **test(ssh): correct prompt cursor boundary expectation** · [b8be8b4](https://github.com/realmx/MantaSH/commit/b8be8b406010f12282384ce7a29812c7b129fdcc)

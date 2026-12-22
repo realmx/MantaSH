@@ -8,6 +8,10 @@
 
 [![Checks](https://github.com/realmx/mantash/actions/workflows/ci.yml/badge.svg)](https://github.com/realmx/mantash/actions/workflows/ci.yml) [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
+![SSH workspace with gateway logs above the SFTP file browser and resource usage and network traffic on the right](assets/screenshots/en/ssh-workspace.png)
+
+*SSH workspace in the Night theme, shown with sample data.* [See split panes, editing, uploads and settings](#screenshots)
+
 ## Install
 
 Install on macOS with Homebrew. Repeating the command when the latest version is installed only reports that no upgrade is needed; update with `brew upgrade --cask mantash`.
@@ -48,17 +52,23 @@ Profiles support five-column CSV import/export: `name,host,port,username,passwor
 
 ## Screenshots
 
-These five **native macOS window captures show an earlier interface**, with the Folded Summit logo and the dark theme of that build, rather than the current wings logo and colors. They use isolated data and a real loopback SSH/SFTP server. Ports, temporary paths and files belong to the test environment, with no production credentials. The window is 1280×800 and the images retain 2× Retina resolution. See the [acceptance record](docs/acceptance.md#readme-原生截图) for the captured build and scope.
+**Local split panes.** Check Git changes and test output on the left while following the web server and background worker on the right.
 
-![Local terminal: dark theme and mixed split panes](assets/screenshots/local-workspace.png)
+![A local tab split into three terminals, each labeled with its working directory](assets/screenshots/en/local-workspace.png)
 
-![SSH file workspace: dark theme and inline file actions](assets/screenshots/ssh-workspace.png)
+**Remote editing.** Open `gateway.toml` from the SSH workspace above and check its path, encoding and line numbers.
 
-![Online editor: dark theme, line numbers, formatting and saving](assets/screenshots/ssh-editor.png)
+![Remote configuration editor with UTF-8 encoding, Format, Discard draft and Save controls](assets/screenshots/en/ssh-editor.png)
 
-![Upload review: file sizes and overwrite option](assets/screenshots/ssh-transfer.png)
+**Batch uploads.** Review names and sizes and remove individual files before uploading. Overwriting existing files is off by default.
 
-![Settings: grouped switches and selected theme and language](assets/screenshots/settings-version.png)
+![Six files in the upload confirmation dialog with the overwrite option unchecked](assets/screenshots/en/ssh-transfer.png)
+
+**Settings.** Adjust interface and terminal text sizes independently and preview the terminal font.
+
+![Night theme and English selected, with a 14 px interface, 12 px Menlo terminal and zsh](assets/screenshots/en/settings-version.png)
+
+The native GPUI interface was rendered offscreen on macOS with isolated sample data. Click an image to view it at 2× resolution. [Rendering and verification notes](docs/acceptance.md#readme-原生截图)
 
 ## Development and Releases
 
