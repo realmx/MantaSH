@@ -773,6 +773,27 @@ impl HistoryParser {
             overflow: false,
         }
     }
+    /// ConPTY can translate OSC 0/2 into title events while dropping private
+    /// OSC 777. Only this attempt’s marker may update local display metadata.
+    pub(crate) fn windows_title<'a>(&self, text: &'a str) -> Option<(Option<String>, &'a str)> {
+        let payload = text.strip_prefix("mantash-cwd;")?;
+        let (token, payload) = payload.split_once(';')?;
+        let (program, directory) = payload.split_once(';')?;
+        let drive = directory.as_bytes();
+        if token != self.token
+            || program.chars().any(char::is_whitespace)
+            || directory.len() > 4096
+            || directory.chars().any(char::is_control)
+            || !(directory.starts_with(r"\\")
+                || (drive.len() >= 3
+                    && drive[0].is_ascii_alphabetic()
+                    && drive[1] == b':'
+                    && matches!(drive[2], b'/' | b'\\')))
+        {
+            return None;
+        }
+        Some((crate::titles::reported_program(program), directory))
+    }
     /// Parse only output from the child, never user keyboard or authentication input.
     pub fn feed(&mut self, input: &[u8]) -> Vec<ShellReport> {
         let mut reports = Vec::new();

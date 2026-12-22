@@ -12,6 +12,7 @@ pub mod encoding;
 pub mod events;
 pub mod file_selection;
 pub mod files;
+pub mod host_import;
 pub mod integration;
 pub mod layout;
 pub mod model;

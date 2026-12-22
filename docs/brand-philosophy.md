@@ -1,4 +1,16 @@
-# 折峰
+# MantaSH 双翼
+
+MantaSH 的应用图标是一只展开双翼的蝠鲼。淡紫色左翼与薄荷绿色右翼之间的留白形成终端提示符 `>`，右翼向下延伸成尾鳍。深色圆角底板让两翼在浅色和深色桌面上都容易辨认。
+
+双翼与工作台共用一组视觉提示：紫色标出当前标签和主要操作，绿色表示已连接或成功。图标颜色固定，界面颜色随白天、黑夜主题变化；连接状态还用文字说明，避免只靠颜色判断。
+
+## 应用图标与平台资源
+
+[generate_wings.py](../scripts/generate_wings.py) 按同一轮廓生成图标。[128px PNG](../assets/wings/mantash.png) 用于文档；macOS 应用包通过 `CFBundleIconFile=mantash.icns` 引用[双翼 ICNS](../assets/wings/mantash.icns)，Windows EXE 与安装器共用[双翼 ICO](../assets/wings/mantash.ico)。生成命令见[设计规范](design.md#品牌资源)。平台图标缓存和安装后的实际显示仍需实机验收。
+
+## 保留的早期标志：折峰
+
+[早期界面实拍](acceptance.md#readme-原生截图)使用的是折峰标志。下列几何和资源说明仅适用于折峰，不用于生成双翼图标。
 
 四片平面沿同一折线汇成字母 M：外侧竖面建立支撑，中央两片在谷底相接。轮廓由明确的折角和连续留白构成，让品牌名称在几何中自然显现。每片的宽度、斜率和接点经过细致校准，使整体具有折叠纸面的秩序与轻盈。
 
@@ -6,16 +18,16 @@
 
 图形宽度占标准画布的 55.8%，以外接轮廓的视觉中心对齐，四周保留充足空间。外侧下缘与中央谷底略有错落，保留选定方案的张力。大尺寸强调色面交接的精确，小尺寸优先保持 M 的开口与外缘，边缘通过高分辨率采样细致收束。
 
-单色版本以同一几何的连续外轮廓表达折峰，避免相邻色面在缩小时出现细缝。透明标识适度收紧画布留白，使原生顶栏与“关于”窗口中的识别尺寸稳定；界面仍按主题强调色着色。彩色平台图标与单色界面标识共享相同的形状比例。
+单色版本以同一几何的连续外轮廓表达折峰，避免相邻色面在缩小时出现细缝。透明标识适度收紧画布留白，使早期顶栏与“关于”窗口中的识别尺寸稳定；单色轮廓可按主题强调色着色。彩色平台图标与单色界面标识共享相同的形状比例。
 
 文字保持独立而克制。正式名称为 MantaSH，品牌图形不嵌入字体，也不改变用户选择的界面字体。图形、文字与周围控件通过留白和视觉重量建立联系；精致来自比例和边缘的反复校准，让标识能够长期、清晰地服务于产品。
 
-## 资源与平台表现
+### 折峰资源与复现
 
-`scripts/generate_logo.py` 是品牌几何与配色的唯一来源，只生成实际使用的四个品牌文件：界面单色 SVG、128px 文档 PNG、Windows ICO 和 macOS ICNS。单色 SVG 使用收紧的 48 单位视框，带底图标使用完整 64 单位画布。完整命令和资源链接见[设计规范](design.md#品牌资源)。
+`scripts/generate_logo.py` 维护折峰的几何与配色，生成四个文件：界面单色 SVG、128px 文档 PNG、Windows ICO 和 macOS ICNS。单色 SVG 使用收紧的 48 单位视框，带底图标使用完整 64 单位画布。完整命令和资源链接见[设计规范](design.md#品牌资源)。
 
-macOS ICNS 使用铺满画布的不透明深蓝底色，不预留透明外圈，也不预先裁圆角，由系统处理原生图标轮廓。Windows ICO 和文档使用的 128px PNG 使用圆角深蓝底；图形的颜色、比例与居中方式一致。
+macOS ICNS 使用铺满画布的不透明深蓝底色，不预留透明外圈，也不预先裁圆角，由系统处理原生图标轮廓。Windows ICO 和 128px PNG 使用圆角深蓝底；图形的颜色、比例与居中方式一致。
 
-运行 `python3 scripts/generate_logo.py --macos-only` 只生成 `assets/mantash.icns`；不带参数则生成全部四个品牌文件。macOS 打包通过 `CFBundleIconFile=mantash.icns` 引用 ICNS，Windows EXE 与安装器引用同一 ICO。应用顶栏与关于窗口的 `mantash-mark.svg` 运行时路径由资源加载器映射到 `assets/mantash-monochrome.svg`。
+运行 `python3 scripts/generate_logo.py --macos-only` 只生成 `assets/mantash.icns`；不带参数则生成全部四个折峰文件。它们与双翼图标分目录保存，文件名相同的 ICO 和 ICNS 不能混用。
 
-多尺寸不透明边缘与已提交资源的一致性由 `python3 -m unittest discover -s tests -p test_logo_assets.py` 检查。独立通用 PNG 只保留文档实际使用的 `assets/mantash-128.png`，其他尺寸由 ICO/ICNS 内置表示。系统图标缓存和安装后呈现仍需平台验收，资源生成与 PNG 预览不代表安装包实机通过。
+`python3 -m unittest discover -s tests -p test_logo_assets.py` 核对折峰资源的生成一致性及 ICNS 各尺寸的不透明边缘。折峰的独立 PNG 为 `assets/mantash-128.png`，其他尺寸由 ICO/ICNS 内置表示。

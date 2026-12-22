@@ -81,6 +81,9 @@ fn actual_shell_io_resize_and_close() {
         }
     );
     // A continuously writing process must not starve a pending geometry change.
+    #[cfg(windows)]
+    session.input(b"while ($true) { Write-Output MANTASH_STREAM }\r".to_vec());
+    #[cfg(not(windows))]
     session.input(b"yes MANTASH_STREAM\r".to_vec());
     std::thread::sleep(Duration::from_millis(100));
     session.resize(140, 32);

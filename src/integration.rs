@@ -132,6 +132,9 @@ pub const POWERSHELL_RC: &str = r#"if (Get-Module -ListAvailable PSReadLine) {
       $command = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($line))
       $directory = if ($PWD.Provider.Name -eq 'FileSystem') { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($PWD.Path)) } else { '' }
       [Console]::Write("$([char]27)]777;mantash;$env:MANTASH_HISTORY_TOKEN;$command;$directory$([char]7)")
+      if ($env:OS -eq 'Windows_NT' -and $directory -and $line -match '^([a-zA-Z][a-zA-Z0-9_.-]*)(?:\s|$)') {
+        $Host.UI.RawUI.WindowTitle = "mantash-cwd;$env:MANTASH_HISTORY_TOKEN;$($Matches[1]);$($PWD.Path)"
+      }
     }
     return $decision
   }.GetNewClosure())
@@ -143,6 +146,9 @@ if (Test-Path Function:\prompt) {
     $mantashPromptText = & $mantashSavedPrompt
     $mantashDirectory = if ($PWD.Provider.Name -eq 'FileSystem') { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($PWD.Path)) } else { '' }
     [Console]::Write("$([char]27)]777;mantash;$env:MANTASH_HISTORY_TOKEN;;$mantashDirectory$([char]7)")
+    if ($env:OS -eq 'Windows_NT' -and $mantashDirectory) {
+      $Host.UI.RawUI.WindowTitle = "mantash-cwd;$env:MANTASH_HISTORY_TOKEN;;$($PWD.Path)"
+    }
     if ($mantashCursorEnabled) { return "$mantashPromptText$([char]27)]777;mantash-cursor;$env:MANTASH_HISTORY_TOKEN;ready$([char]7)" }
     return $mantashPromptText
   }.GetNewClosure())
@@ -159,7 +165,7 @@ foreach ($mantashEditor in @('vim','nvim','nano')) {
 
 /// CMD expands $E only when drawing its prompt, keeping the marker out of command input.
 pub fn cmd_prompt(original: &str, token: &str) -> String {
-    format!("{original}$E]777;mantash-cursor;{token};ready$E\\")
+    format!(r"{original}$E]777;mantash-cursor;{token};ready$E\$E]2;mantash-cwd;{token};;$P$E\")
 }
 
 /// Shell-quote a literal argument without expansion or command substitution.

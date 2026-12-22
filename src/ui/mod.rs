@@ -1,5 +1,6 @@
 //! Native workbench. Every view action targets an explicit session/document identifier.
 mod i18n;
+mod session_bar;
 mod settings;
 mod shell;
 mod terminal_view;
@@ -17,6 +18,7 @@ mod ports;
 mod process_qa;
 #[cfg(debug_assertions)]
 pub mod qa;
+mod quick;
 #[cfg(not(debug_assertions))]
 mod qa {
     use super::*;
@@ -29,7 +31,6 @@ mod qa {
         pub(super) connection_rows: HashMap<u128, Bounds<Pixels>>,
         pub(super) connection_thumb_bounds: Option<Bounds<Pixels>>,
         pub(super) connection_scrollbar_bounds: Option<Bounds<Pixels>>,
-        pub(super) connection_add_bounds: Option<Bounds<Pixels>>,
         pub(super) modal_bounds: Option<Bounds<Pixels>>,
         pub(super) dialog_frame_bounds: Option<Bounds<Pixels>>,
         pub(super) transfer_footer_bounds: Option<Bounds<Pixels>>,
@@ -100,6 +101,7 @@ actions!(
         NewLocal,
         NewSsh,
         OpenConnections,
+        QuickJump,
         CloseActive,
         SplitRight,
         SplitDown,
@@ -115,6 +117,7 @@ actions!(
         ToggleFiles,
         ToggleHistory,
         ToggleSystem,
+        ToggleTerminalFocus,
         NextPane,
         OpenResourceDetails,
         ModalNext,
@@ -214,6 +217,8 @@ pub(super) struct Document {
 pub(super) struct Pane {
     owner: Owner,
     spec: SessionSpec,
+    /// One-off SSH tabs neither survive restart nor use saved credentials, even on retry.
+    temporary_ssh: bool,
     state: ConnectionState,
     terminal: Option<Entity<TerminalView>>,
     pending_terminal: Option<Entity<TerminalView>>,
@@ -255,7 +260,33 @@ pub(super) struct Tab {
     panes: Vec<Pane>,
     active: usize,
     layout: PaneLayout,
+    /// Transient view only. Never discard the split tree or persist hidden SSH panels.
+    terminal_only: bool,
     scroll: ScrollHandle,
+}
+impl Tab {
+    fn single(pane: Pane) -> Self {
+        Self {
+            id: Id::new_v4(),
+            layout: PaneLayout::single(pane.owner.session),
+            panes: vec![pane],
+            active: 0,
+            terminal_only: false,
+            scroll: ScrollHandle::new(),
+        }
+    }
+
+    fn can_focus_terminal(&self) -> bool {
+        self.panes
+            .get(self.active)
+            .is_some_and(|pane| match pane.spec {
+                SessionSpec::Local { .. } => self.panes.len() > 1,
+                SessionSpec::Ssh { .. } => {
+                    pane.state == ConnectionState::Connected
+                        && (pane.files_open || pane.tool.is_some())
+                }
+            })
+    }
 }
 /// Header scrolling is independent from each tab's terminal workspace scrolling.
 #[derive(Default)]
@@ -572,6 +603,7 @@ impl Workbench {
                 panes,
                 active,
                 layout,
+                terminal_only: false,
                 scroll: ScrollHandle::new(),
             });
         }
@@ -748,11 +780,21 @@ impl Workbench {
         cx.notify();
     }
     fn workspace(&self) -> Workspace {
+        // Only local tabs can split. Skip the whole one-off tab, adjusting the
+        // saved index so reordering it never changes the restored selection.
+        let persistent = |tab: &&Tab| !tab.panes.iter().any(|pane| pane.temporary_ssh);
         Workspace {
-            active_tab: self.active,
+            active_tab: self
+                .tabs
+                .iter()
+                .take(self.active + 1)
+                .filter(persistent)
+                .count()
+                .saturating_sub(1),
             tabs: self
                 .tabs
                 .iter()
+                .filter(persistent)
                 .map(|tab| SavedTab {
                     id: tab.id,
                     active_pane: tab.panes[tab.active].owner.session,
@@ -792,44 +834,62 @@ impl Workbench {
             self.register_layout_focus(second, cx);
         }
     }
+    fn terminal_only(&self) -> bool {
+        self.tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.terminal_only)
+    }
+
+    /// Local splits and SSH panels share a reversible, per-tab focus command.
+    fn toggle_terminal_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal.is_some() {
+            return;
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active)
+            && (tab.terminal_only || tab.can_focus_terminal())
+        {
+            tab.terminal_only = !tab.terminal_only;
+            self.focus_active(window, cx);
+            cx.notify();
+        }
+    }
+
     pub(super) fn active_tool(&self) -> Option<Tool> {
+        if self.terminal_only() {
+            return None;
+        }
         self.active_pane()
             .filter(|p| matches!(p.spec, SessionSpec::Ssh { .. }))
             .and_then(|p| p.tool)
     }
     pub(super) fn set_active_tool(&mut self, tool: Option<Tool>, cx: &mut Context<Self>) {
-        if let Some(pane) = self
-            .tabs
-            .get_mut(self.active)
-            .and_then(|t| t.panes.get_mut(t.active))
+        if let Some(tab) = self.tabs.get_mut(self.active)
+            && let Some(pane) = tab.panes.get_mut(tab.active)
+            && matches!(pane.spec, SessionSpec::Ssh { .. })
         {
-            if matches!(pane.spec, SessionSpec::Ssh { .. }) {
-                pane.tool = tool;
-                if let Some(tool) = tool {
-                    pane.last_tool = tool;
-                }
+            tab.terminal_only = false;
+            pane.tool = tool;
+            if let Some(tool) = tool {
+                pane.last_tool = tool;
             }
+            self.changed(cx);
         }
-        self.changed(cx);
     }
     /// Open the bottom SSH file panel and lazily load its first directory.
     pub(super) fn open_files_panel(&mut self, cx: &mut Context<Self>) {
-        let Some((owner, loaded, loading)) = self.active_pane().and_then(|pane| {
-            (matches!(pane.spec, SessionSpec::Ssh { .. })
-                && pane.state == ConnectionState::Connected)
-                .then_some((pane.owner, pane.files.loaded, pane.files.loading))
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let Some(pane) = tab.panes.get_mut(tab.active).filter(|pane| {
+            matches!(pane.spec, SessionSpec::Ssh { .. }) && pane.state == ConnectionState::Connected
         }) else {
             return;
         };
-        let opened = self
-            .pane_mut(owner)
-            .map(|pane| {
-                let opened = !pane.files_open;
-                pane.files_open = true;
-                opened
-            })
-            .unwrap_or(false);
-        if !loaded && !loading {
+        let opened = tab.terminal_only || !pane.files_open;
+        tab.terminal_only = false;
+        pane.files_open = true;
+        if !pane.files.loaded && !pane.files.loading {
+            let owner = pane.owner;
             self.navigate(owner, None, cx);
         } else if opened {
             self.changed(cx);
@@ -844,7 +904,7 @@ impl Workbench {
         }) else {
             return;
         };
-        if is_open {
+        if is_open && !self.terminal_only() {
             if let Some(pane) = self.pane_mut(owner) {
                 pane.files_open = false;
             }
@@ -867,9 +927,7 @@ impl Workbench {
             .unwrap_or(180.)
     }
     pub(super) fn files_height(&self, window: &Window) -> f32 {
-        let available = f32::from(window.viewport_size().height)
-            - (self.prefs.ui_size * 1.45 + 14.).max(36.)
-            - 28.;
+        let available = f32::from(window.viewport_size().height) - self.session_bar_height() - 28.;
         self.prefs
             .files_preferred_height
             .filter(|v| v.is_finite())
@@ -910,6 +968,8 @@ impl Workbench {
             } else {
                 self.root_focus.focus(window);
             }
+        } else {
+            self.root_focus.focus(window);
         }
     }
     fn create_pane(
@@ -955,6 +1015,7 @@ impl Workbench {
         );
         Pane {
             owner,
+            temporary_ssh: false,
             tool: None,
             last_tool: Tool::System,
             files_open: false,
@@ -1032,17 +1093,17 @@ impl Workbench {
         owner: Owner,
         spec: SessionSpec,
         secret: String,
-        _remember: bool,
+        allow_vault: bool,
         cx: &mut Context<Self>,
     ) -> Entity<TerminalView> {
-        self.start_terminal_with_buffer(owner, spec, secret, _remember, None, cx)
+        self.start_terminal_with_buffer(owner, spec, secret, allow_vault, None, cx)
     }
     fn start_terminal_with_buffer(
         &mut self,
         owner: Owner,
         spec: SessionSpec,
         secret: String,
-        _remember: bool,
+        allow_vault: bool,
         terminal: Option<std::sync::Arc<parking_lot::Mutex<crate::terminal::TerminalBuffer>>>,
         cx: &mut Context<Self>,
     ) -> Entity<TerminalView> {
@@ -1050,7 +1111,7 @@ impl Workbench {
             owner,
             spec,
             zeroize::Zeroizing::new(secret),
-            self.prefs.remember_credentials,
+            allow_vault && self.prefs.remember_credentials,
             terminal,
         );
         let terminal = cx.new(|cx| TerminalView::new(session, self.prefs.clone(), cx));
@@ -1090,13 +1151,7 @@ impl Workbench {
         self.invalidate_commit_navigation();
         self.compact_sidebar_open = false;
         let pane = self.create_pane(spec, true, window, cx);
-        self.tabs.push(Tab {
-            id: Id::new_v4(),
-            layout: PaneLayout::single(pane.owner.session),
-            panes: vec![pane],
-            active: 0,
-            scroll: ScrollHandle::new(),
-        });
+        self.tabs.push(Tab::single(pane));
         self.active = self.tabs.len() - 1;
         self.focus_active(window, cx);
         self.changed(cx);
@@ -1122,21 +1177,27 @@ impl Workbench {
                 return;
             }
         }
+        self.start_ssh_tab(profile, secret, false, window, cx);
+    }
+    /// Both saved and one-off destinations use the same verified SSH lifecycle.
+    fn start_ssh_tab(
+        &mut self,
+        profile: Profile,
+        secret: String,
+        temporary: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // New sessions start in UTF-8; encoding is changed per session on the SSH page.
         let spec = SessionSpec::Ssh {
             profile,
             encoding: crate::encoding::Encoding::default(),
         };
         let mut pane = self.create_pane(spec.clone(), false, window, cx);
-        pane.terminal = Some(self.start_terminal(pane.owner, spec, secret, remember, cx));
+        pane.temporary_ssh = temporary;
+        pane.terminal = Some(self.start_terminal(pane.owner, spec, secret, !temporary, cx));
         pane.state = ConnectionState::Connecting;
-        self.tabs.push(Tab {
-            id: Id::new_v4(),
-            layout: PaneLayout::single(pane.owner.session),
-            panes: vec![pane],
-            active: 0,
-            scroll: ScrollHandle::new(),
-        });
+        self.tabs.push(Tab::single(pane));
         self.active = self.tabs.len() - 1;
         self.focus_active(window, cx);
         self.changed(cx);
@@ -1145,7 +1206,7 @@ impl Workbench {
         &mut self,
         old: Owner,
         secret: String,
-        remember: bool,
+        _remember: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1158,7 +1219,7 @@ impl Workbench {
             // old queued event before creating the replacement attempt.
             self.cancel_credential_prompt(old);
         }
-        let Some(mut spec) = self
+        let Some((mut spec, temporary)) = self
             .pane(old)
             .filter(|p| {
                 !matches!(
@@ -1168,11 +1229,11 @@ impl Workbench {
                         | ConnectionState::HostVerification
                 )
             })
-            .map(|p| p.spec.clone())
+            .map(|p| (p.spec.clone(), p.temporary_ssh))
         else {
             return;
         };
-        if let SessionSpec::Ssh { profile, .. } = &mut spec {
+        if !temporary && let SessionSpec::Ssh { profile, .. } = &mut spec {
             if let Some(saved) = self.profiles.iter().find(|saved| saved.id == profile.id) {
                 *profile = saved.clone();
             }
@@ -1202,7 +1263,7 @@ impl Workbench {
             attempt: Id::new_v4(),
         };
         let terminal =
-            self.start_terminal_with_buffer(owner, spec.clone(), secret, remember, preserved, cx);
+            self.start_terminal_with_buffer(owner, spec.clone(), secret, !temporary, preserved, cx);
         if let Some(pane) = self.pane_mut(old) {
             pane.spec = spec;
             pane.owner = owner;
@@ -1214,6 +1275,18 @@ impl Workbench {
                 });
             }
             pane.pending_terminal = Some(terminal);
+            // The next listing may fail or resolve on a different host. No row,
+            // selection or expanded directory from the old attempt is actionable.
+            pane.files.entries.clear();
+            pane.files.selected.clear();
+            pane.files.link_target = None;
+            pane.files.tree_children.clear();
+            pane.files.tree_expanded.clear();
+            pane.files.tree_rows = Rc::new(Vec::new());
+            pane.files.tree_content_w = 0.;
+            pane.files.tree_request = None;
+            pane.files.tree_auto_load = false;
+            pane.files.tree_loading_path = None;
             pane.files.error = None;
             pane.files.request = None;
             pane.files.loading = false;
@@ -1291,6 +1364,7 @@ impl Workbench {
         let added = pane.owner.session;
         let tab = &mut self.tabs[self.active];
         if tab.layout.split(target, added, direction) {
+            tab.terminal_only = false;
             tab.panes.push(pane);
             tab.active = tab.panes.len() - 1;
             let layout = tab.layout.clone();
@@ -1302,6 +1376,11 @@ impl Workbench {
         self.changed(cx);
     }
     pub(super) fn set_tool(&mut self, tool: Tool, cx: &mut Context<Self>) {
+        if !self.active_pane().is_some_and(|pane| {
+            matches!(pane.spec, SessionSpec::Ssh { .. }) && pane.state == ConnectionState::Connected
+        }) {
+            return;
+        }
         if tool == Tool::Files {
             self.open_files_panel(cx);
             return;
@@ -1451,6 +1530,7 @@ impl Workbench {
             if let Some(pane) = self.active_pane() {
                 if !pane.files.loaded
                     && !pane.files.loading
+                    && pane.files.error.is_none()
                     && pane.state == ConnectionState::Connected
                 {
                     self.navigate(pane.owner, None, cx);
@@ -1513,11 +1593,24 @@ impl Workbench {
             Event::Qa(request) => self.qa_request(request, window, cx),
             Event::State(owner, state) => {
                 let open_files = self.prefs.open_files_on_connect;
-                if let Some(pane) = self.pane_mut(owner) {
+                let ended = matches!(
+                    state,
+                    ConnectionState::Disconnected
+                        | ConnectionState::Failed(_)
+                        | ConnectionState::Cancelled
+                );
+                let focus_restored = self.modal.is_none()
+                    && self.active_owner() == Some(owner)
+                    && self.root_focus.is_focused(window);
+                if let Some((terminal_only, pane)) = self.tabs.iter_mut().find_map(|tab| {
+                    let pane = tab.panes.iter_mut().find(|pane| pane.owner == owner)?;
+                    Some((&mut tab.terminal_only, pane))
+                }) {
+                    let remote = matches!(pane.spec, SessionSpec::Ssh { .. });
                     if pane.state == ConnectionState::Cancelled {
                         return;
                     }
-                    if state == ConnectionState::Connected {
+                    if remote && state == ConnectionState::Connected {
                         pane.tool = Some(Tool::System);
                         pane.files_open = open_files;
                         if let Some(terminal) = pane.pending_terminal.take() {
@@ -1529,7 +1622,7 @@ impl Workbench {
                                 view.connected = true;
                                 cx.notify();
                             });
-                            if restore_focus {
+                            if restore_focus || focus_restored {
                                 terminal.focus_handle(cx).focus(window);
                             }
                             pane.terminal = Some(terminal);
@@ -1537,21 +1630,13 @@ impl Workbench {
                             pane.monitor_history = Default::default();
                             pane.last_sample = Instant::now() - Duration::from_secs(30);
                         }
-                    } else if matches!(
-                        state,
-                        ConnectionState::Disconnected
-                            | ConnectionState::Failed(_)
-                            | ConnectionState::Cancelled
-                    ) {
-                        pane.pending_terminal = None;
                     }
                     pane.state = state.clone();
-                    if matches!(
-                        state,
-                        ConnectionState::Disconnected
-                            | ConnectionState::Failed(_)
-                            | ConnectionState::Cancelled
-                    ) {
+                    if ended {
+                        if remote {
+                            *terminal_only = false;
+                        }
+                        pane.pending_terminal = None;
                         pane.program = None;
                         pane.files.loading = false;
                         pane.files.request = None;
@@ -1575,18 +1660,12 @@ impl Workbench {
                             cx.notify();
                         });
                     }
-                    if matches!(
-                        state,
-                        ConnectionState::Cancelled
-                            | ConnectionState::Disconnected
-                            | ConnectionState::Failed(_)
-                    ) {
-                        if matches!(&self.modal, Some(Modal::Trust { owner: o, .. }) | Some(Modal::Credentials { owner: o, .. }) if *o == owner)
-                        {
-                            self.dismiss(window, cx);
-                        }
+                    if ended
+                        && matches!(&self.modal, Some(Modal::Trust { owner: o, .. }) | Some(Modal::Credentials { owner: o, .. }) if *o == owner)
+                    {
+                        self.dismiss(window, cx);
                     }
-                    if state == ConnectionState::Connected {
+                    if remote && state == ConnectionState::Connected {
                         if open_files {
                             self.navigate(owner, None, cx);
                         }
@@ -1785,10 +1864,10 @@ impl Workbench {
                     if pane.files.request == Some(request) {
                         pane.files.loading = false;
                         pane.files.tree_loading_path = None;
-                        pane.files.loaded = true;
                         let mut loaded_ok = false;
                         match result {
                             Ok((path, entries)) => {
+                                pane.files.loaded = true;
                                 pane.files.path = path.clone();
                                 // Keep the toolbar input's value in sync with
                                 // the resolved directory (see

@@ -13,6 +13,7 @@ use std::{
     collections::HashMap,
     io::{Read, Write},
     sync::Arc,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
@@ -37,15 +38,29 @@ pub struct Session {
     pub cancel: CancellationToken,
     pub remote: Mutex<Option<Arc<Remote>>>,
     pub output_wakeup: crate::terminal_io::OutputWakeup,
+    /// A fresh attempt starts unlocked. Only user-originated input is gated.
+    input_locked: AtomicBool,
     /// Serializes local PTY geometry changes with output parsing. The PTY must
     /// report its new size before the emulator accepts bytes produced for it.
     pub resize_lock: Arc<Mutex<()>>,
 }
 impl Session {
-    /// Queue terminal input without blocking the main thread.
+    pub fn input_locked(&self) -> bool {
+        self.input_locked.load(Ordering::Relaxed)
+    }
+    pub fn set_input_locked(&self, locked: bool) {
+        self.input_locked.store(locked, Ordering::Relaxed);
+    }
+    /// Reject input at the shared boundary, including command history and paste.
     pub fn input(&self, bytes: Vec<u8>) {
-        if !self.cancel.is_cancelled() {
+        if !self.input_locked() && !self.cancel.is_cancelled() {
             self.terminal.lock().input_sent(&bytes);
+            self.reply(bytes);
+        }
+    }
+    /// DA/DSR and terminal size responses are protocol traffic, not user commands.
+    fn reply(&self, bytes: Vec<u8>) {
+        if !self.cancel.is_cancelled() {
             let _ = self.commands.send(Command::Input(bytes));
         }
     }
@@ -199,6 +214,7 @@ impl Backend {
             cancel: CancellationToken::new(),
             remote: Mutex::new(None),
             output_wakeup: Default::default(),
+            input_locked: AtomicBool::new(false),
             resize_lock: Arc::new(Mutex::new(())),
         });
         if let Some(old) = self.sessions.lock().insert(owner.session, session.clone()) {
@@ -739,14 +755,25 @@ impl Backend {
         for event in events {
             match event {
                 alacritty_terminal::event::Event::PtyWrite(text) => {
-                    session.input(text.into_bytes())
+                    session.reply(text.into_bytes())
                 }
                 alacritty_terminal::event::Event::Title(text) => {
+                    if matches!(session.spec, SessionSpec::Local { .. })
+                        && text.starts_with("mantash-cwd;")
+                    {
+                        if let Some((program, directory)) = history.windows_title(&text) {
+                            let _ = self
+                                .events
+                                .try_send(Event::Directory(session.owner, directory.into()));
+                            let _ = self.events.try_send(Event::Program(session.owner, program));
+                        }
+                        continue;
+                    }
                     let _ = self.events.try_send(Event::Title(session.owner, text));
                 }
                 alacritty_terminal::event::Event::TextAreaSizeRequest(format) => {
                     let s = session.terminal.lock().size;
-                    session.input(
+                    session.reply(
                         format(alacritty_terminal::event::WindowSize {
                             num_lines: s.rows as u16,
                             num_cols: s.cols as u16,
@@ -1129,10 +1156,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cancelled_feed_waiting_for_grid_cannot_mutate_reconnected_buffer() {
-        let directory = tempfile::tempdir().unwrap();
-        let (backend, _, _, _) = Backend::initialize_in(directory.path().into()).unwrap();
-        let (commands, _receiver) = mpsc::unbounded_channel();
+    fn conpty_title_reports_are_scoped_and_never_used_as_history() {
+        let parser = HistoryParser::new("per-shell".into());
+        assert_eq!(
+            parser.windows_title(r"mantash-cwd;per-shell;vim;D:\源代码\api;v2"),
+            Some((Some("vim".into()), r"D:\源代码\api;v2"))
+        );
+        assert_eq!(
+            parser.windows_title(r"mantash-cwd;per-shell;;C:\"),
+            Some((None, r"C:\"))
+        );
+        for rejected in [
+            "name@host:~",
+            r"mantash-cwd;other;vim;C:\work",
+            r"mantash-cwd;per-shell;vim config;C:\work",
+            "mantash-cwd;per-shell;;relative",
+        ] {
+            assert!(parser.windows_title(rejected).is_none());
+        }
+    }
+
+    fn test_session() -> (Arc<Session>, mpsc::UnboundedReceiver<Command>) {
+        let (commands, receiver) = mpsc::unbounded_channel();
         let session = Arc::new(Session {
             owner: Owner::new(),
             spec: SessionSpec::Local {
@@ -1147,8 +1192,36 @@ mod tests {
             cancel: CancellationToken::new(),
             remote: Mutex::new(None),
             output_wakeup: Default::default(),
+            input_locked: AtomicBool::new(false),
             resize_lock: Arc::new(Mutex::new(())),
         });
+        (session, receiver)
+    }
+
+    #[test]
+    fn lock_stops_user_commands_but_not_protocol_replies_or_new_attempts() {
+        let (session, mut rx) = test_session();
+        session.set_input_locked(true);
+        session.input(b"ignored".to_vec());
+        assert!(rx.try_recv().is_err());
+        session.reply(b"response".to_vec());
+        assert!(matches!(rx.try_recv(),Ok(Command::Input(bytes)) if bytes==b"response"));
+        let (other, _) = test_session();
+        assert!(!other.input_locked());
+        session.set_input_locked(false);
+        session.input(b"ok".to_vec());
+        assert!(matches!(rx.try_recv(),Ok(Command::Input(bytes)) if bytes==b"ok"));
+        session.close();
+        session.reply(b"late".to_vec());
+        assert!(matches!(rx.try_recv(), Ok(Command::Close)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn cancelled_feed_waiting_for_grid_cannot_mutate_reconnected_buffer() {
+        let directory = tempfile::tempdir().unwrap();
+        let (backend, _, _, _) = Backend::initialize_in(directory.path().into()).unwrap();
+        let (session, _receiver) = test_session();
         backend
             .sessions
             .lock()

@@ -6,7 +6,7 @@ MantaSH 的文档按使用、工程维护和发布验收组织。功能以当前
 
 | 文档 | 内容 |
 |---|---|
-| [项目首页](../README.md) / [English](../README.en.md) | 安装包、Homebrew、原生界面截图与源码启动 |
+| [项目首页](../README.md) / [English](../README.en.md) | 安装包、Homebrew、早期原生界面实拍与源码启动 |
 | [功能与范围](features.md) | 完整功能导航、平台范围和产品限制 |
 | [用户手册](user-guide.md) | 本地终端、SSH、连接库、CSV、文件传输、编辑、历史、监控、设置、恢复与快捷键 |
 | [自动更新](updates.md) | 自动与手动检查、下载校验、安装条件、取消与失败处理 |

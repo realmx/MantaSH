@@ -4,6 +4,10 @@
 
 ## 当前源码变更
 
+- 重整原生终端工作台：采用双翼图标和日夜主题，精简顶部与 SSH 工具栏。新增快速跳转、临时连接、按会话锁定输入和可还原的专注视图；本地标签跟随活动窗格的目录及程序名，SSH 标签使用连接资料名或地址。
+- 优化主机库筛选、文件选择、系统概览和监控图表。可从用户手动选择的试用版 `hosts.sqlite3` 预览导入主机资料，不迁移密码或信任指纹；文件菜单执行前复核会话、目录和选区。
+- 修复 Windows 高 DPI 下的窗口还原与 32 位 ConPTY 调用约定，增加跨平台回归检查。将 SSH 依赖 `russh` 更新至 0.65.1。
+
 - 修复系统概览网络趋势图断断续续、大部分空白的问题：相邻采样的实际间隔为 3 秒等待加远端命令与 SSH 往返耗时（按整秒计常达 6–8 秒），原先超过 6 秒即断线，使连续流量被拆成孤立单点；断线阈值改为 15 秒，并在采样失败或因隐藏概览、打开其它弹窗、切换标签错过刷新时显式断开，不把未观测区间连成线。孤立单点改按与折线相同的坐标居中绘制并限制在图内，低流量单点不再落到图表底边之外。补充慢主机间隔保持连续、失败/暂停与长间隔仍断线、错过刷新判定及绘图坐标测试。
 - 修复 SSH 重连后再次打开同一文件仍显示“原连接已失效”、无法编辑和保存的问题：重连时丢弃未修改的旧文档，双击、右键或预览入口重新打开时经当前连接读取最新内容；有未保存修改的旧草稿在编辑器底栏提供“在当前连接继续编辑”，仅当同一会话已连接且主机、端口、用户名与打开时一致才可改绑并通过原保存流程写入（仍为最后保存覆盖），端点变化时仍可编辑或复制草稿，但不能保存到当前连接；旧草稿也可直接放弃，底栏状态改为换行显示不裁切。补充判定纯逻辑测试、QA 动作与验收脚本及文档。
 - 编辑/预览弹窗顶部工具栏（文件路径、编码、格式化/编辑按钮）补上与标题栏和底栏一致的内边距：左右 12px（`theme::SPACE_PANEL`）、顶部 8px（`theme::SPACE_CONTROL`），不再贴着弹窗边缘。
@@ -110,6 +114,17 @@ MantaSH 首个公开产品版本，包含：
 本区由提交前钩子按 Git 完整历史自动生成，随每次提交写入，覆盖到该提交的上一提交（最新一条在下次提交时补入）；包含普通提交、合并和文档更新，仅省略旧版 Actions 机器人的日志同步提交。日期为提交日期，正文保留原始说明，不代表对应版本已经发布或通过平台验收。
 
 ### 2026-11-12
+
+- **test(ssh): correct prompt cursor boundary expectation** · [b8be8b4](https://github.com/realmx/MantaSH/commit/b8be8b406010f12282384ce7a29812c7b129fdcc)
+
+<details>
+<summary>完整提交说明</summary>
+
+```text
+The eight-column remote prompt followed by abc leaves the cursor at column 11, so returning to column 8 requires three left movements. Also reject column 7 at the prompt boundary to verify color escapes add no visible columns.
+```
+
+</details>
 
 - **fix(ci): migrate macOS runners and update SSH test callback** · [b2578cf](https://github.com/realmx/MantaSH/commit/b2578cf130567cc4c0bdf233a47c015111ff5204)
 

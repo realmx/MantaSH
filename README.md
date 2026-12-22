@@ -1,10 +1,10 @@
 # MantaSH
 
-![MantaSH 折峰 Logo](assets/mantash-128.png)
+![MantaSH 双翼标志](assets/wings/mantash.png)
 
 [English](README.en.md)
 
-**MantaSH** 是基于 Rust 和 GPUI 的原生终端工作台，将本地 Shell、SSH、远程文件、编辑和 Linux 主机监控集中在一个窗口中。
+**MantaSH** 是用 Rust 和 GPUI 构建的原生 SSH 工作台。在同一个窗口里，可以使用本地终端、连接 SSH、通过 SFTP 管理和编辑文件，并查看 Linux 主机的资源用量。
 
 [![Checks](https://github.com/realmx/mantash/actions/workflows/ci.yml/badge.svg)](https://github.com/realmx/mantash/actions/workflows/ci.yml) [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
@@ -32,7 +32,7 @@ brew install realmx/taps/mantash --cask
 
 - 本地 PTY、多标签与 Shell 集成；每个本地标签最多 10 个左右、上下或混合窗格，SSH 不分屏。
 - SSH 密码认证、主机指纹确认、断开重连和本机加密凭据；连接库支持搜索、排序、克隆、多选及 CSV 导入导出。
-- SFTP 浏览、复制、移动、重命名、删除、上传下载、后台传输与记录；在线编辑支持 8 MB 内普通文本、严格编码、草稿及可撤销基础格式化。
+- SFTP 浏览、复制、移动、重命名、删除、上传下载、后台传输与记录；在线编辑支持不超过 8 MB 的普通文本、严格编码、会话内草稿及可撤销的基础格式化。
 - SSH 共享命令历史，支持搜索、复制、填入和明确执行；Linux 远端提供资源、进程、端口详情及确认后的进程结束操作。
 - 中英文、明暗主题、系统外观跟随、字体字号、工作区恢复，以及确认后下载、校验和安装的自动更新。
 
@@ -40,13 +40,15 @@ brew install realmx/taps/mantash --cask
 
 ## 开始使用
 
-启动后进入本地 Shell；点击加号新建本地标签。通过“连接”添加 SSH 资料，连接前请经可信渠道核对主机指纹。
+首次启动会打开本地 Shell。点击顶栏终端图标新建本地标签，或点击服务器图标打开主机库并添加 SSH 资料。首次连接或主机指纹变化时，请先通过可信渠道核对指纹。每个 SSH 标签独立显示终端、下方文件面板和右侧系统概览。专注模式可临时收起面板，或在本地分屏中放大当前窗格。
 
-连接资料支持 `name,host,port,username,password` 五列 CSV 导入导出；导出密码为明文，请按敏感文件处理。重启后本地标签启动新的 Shell，SSH 需手动重连，编辑草稿不保留。详见[用户手册](docs/user-guide.md)。
+通过 `Cmd+K`（Windows `Ctrl+Shift+K`）快速切换会话或输入 `user@host:port` 临时连接。SSH 工具栏支持锁定当前终端输入；用过试用版的用户可在“主机库 → 导入”手动选择 `hosts.sqlite3`。见[快速跳转与输入保护](docs/user-guide.md#快速跳转与输入保护)。
+
+连接资料支持 `name,host,port,username,password` 五列 CSV 导入导出。**导出的密码为明文，请按敏感文件处理。** 重启后本地标签启动新的 Shell，SSH 需手动重连，编辑草稿不保留。详见[用户手册](docs/user-guide.md)。
 
 ## 界面预览
 
-以下为使用折峰 Logo 的 macOS 原生窗口实拍，五张截图统一使用黑夜主题。截图使用隔离数据目录与真实回环 SSH/SFTP 服务，端口、临时路径和文件仅属于测试环境，不含生产凭据。窗口为 1280×800，图片保留 2× Retina 分辨率；拍摄构建与证据范围见[验收记录](docs/acceptance.md#readme-原生截图)。
+以下五张是**早期界面的 macOS 原生窗口实拍**，使用当时的折峰标志和黑夜主题，不代表当前双翼标志与配色。拍摄使用隔离数据目录和真实回环 SSH/SFTP 服务，端口、临时路径和文件仅属于测试环境，不含生产凭据。窗口为 1280×800，图片保留 2× Retina 分辨率；拍摄构建与证据范围见[验收记录](docs/acceptance.md#readme-原生截图)。
 
 ![本地终端：黑夜主题与混合分屏](assets/screenshots/local-workspace.png)
 

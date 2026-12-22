@@ -110,7 +110,10 @@ pub enum Action {
     /// Offline rendering fixture; only available inside the explicitly isolated debug driver.
     OverviewFixture {
         samples: Vec<crate::monitor::Sample>,
+        #[serde(default)]
+        with_files: bool,
     },
+    ClearFileSelection,
     /// Isolated, bounded port rows. Does not open a transport or enable sampling.
     PortsFixture {
         ports: Vec<crate::monitor::Port>,
@@ -177,6 +180,14 @@ pub enum Action {
     FocusPane {
         index: usize,
     },
+    /// Invoke the same view command as the menu, without dispatching a key.
+    ToggleTerminalFocus,
+    /// Metadata only. Exercise the production title events on an isolated local pane.
+    TabMetadataFixture {
+        index: usize,
+        running: bool,
+    },
+    QuickJump,
     ClosePane {
         index: usize,
     },
@@ -438,13 +449,14 @@ pub(super) struct Controller {
     sequence: u64,
     last_snapshot: Instant,
     pub(super) header_controls: HashMap<&'static str, Bounds<Pixels>>,
+    pub(super) session_controls: Vec<Bounds<Pixels>>,
     pub(super) settings_switch_bounds: HashMap<&'static str, Bounds<Pixels>>,
     /// Painted connection row bounds keyed by profile UUID; uniform_list only
     /// reports the rows it actually laid out, so entries follow visibility.
     pub(super) connection_rows: HashMap<u128, Bounds<Pixels>>,
     pub(super) connection_thumb_bounds: Option<Bounds<Pixels>>,
     pub(super) connection_scrollbar_bounds: Option<Bounds<Pixels>>,
-    pub(super) connection_add_bounds: Option<Bounds<Pixels>>,
+    pub(super) connection_toolbar: Vec<Bounds<Pixels>>,
     pub(super) modal_bounds: Option<Bounds<Pixels>>,
     pub(super) dialog_frame_bounds: Option<Bounds<Pixels>>,
     pub(super) dialog_revision: u64,
@@ -505,7 +517,7 @@ impl Controller {
             last_snapshot: Instant::now() - Duration::from_secs(1),
             connection_scrollbar_bounds: None,
             connection_thumb_bounds: None,
-            connection_add_bounds: None,
+            connection_toolbar: vec![],
             modal_bounds: None,
             dialog_frame_bounds: None,
             dialog_revision: 0,
@@ -513,6 +525,7 @@ impl Controller {
             process_footer_bounds: None,
             process_geometry: HashMap::new(),
             header_controls: HashMap::new(),
+            session_controls: vec![],
             settings_switch_bounds: HashMap::new(),
             transfer_geometry: HashMap::new(),
             connection_rows: HashMap::new(),
@@ -720,13 +733,7 @@ impl Workbench {
                     pane.monitor = Some(sample);
                     pane.monitor_error = refresh_error;
                     let owner = pane.owner;
-                    self.tabs.push(Tab {
-                        id: Id::new_v4(),
-                        layout: PaneLayout::single(owner.session),
-                        panes: vec![pane],
-                        active: 0,
-                        scroll: ScrollHandle::new(),
-                    });
+                    self.tabs.push(Tab::single(pane));
                     self.active = self.tabs.len() - 1;
                     if let Some(qa) = &mut self.qa {
                         qa.ports_fixture_owner = Some(owner);
@@ -864,8 +871,11 @@ impl Workbench {
                     }
                 }
             }
-            Action::OverviewFixture { samples } => {
-                // Build a disconnected test-only view. It never opens a transport or enables signals.
+            Action::OverviewFixture {
+                samples,
+                with_files,
+            } => {
+                // Build an offline test-only view. It never opens a transport or enables signals.
                 if samples.is_empty()
                     || samples.len() > 61
                     || samples.iter().any(|sample| {
@@ -903,13 +913,33 @@ impl Workbench {
                 pane.tool = Some(Tool::System);
                 pane.last_tool = Tool::System;
                 pane.monitor_page = SystemPage::Overview;
-                self.tabs.push(Tab {
-                    id: Id::new_v4(),
-                    layout: PaneLayout::single(pane.owner.session),
-                    panes: vec![pane],
-                    active: 0,
-                    scroll: ScrollHandle::new(),
-                });
+                if with_files {
+                    // An offline UI sample like PortsFixture. Pin monitoring and listing
+                    // to this synthetic owner; there is no SSH transport or real file I/O.
+                    pane.state = ConnectionState::Connected;
+                    pane.monitor_request = Some(Id::new_v4());
+                    pane.files_open = true;
+                    pane.files.path = "/".into();
+                    pane.files
+                        .input
+                        .update(cx, |s, cx| s.set_value("/", window, cx));
+                    pane.files.loaded = true;
+                    pane.files.request = Some(Id::new_v4());
+                    pane.files.entries = ["config", "README.md", ".hidden"]
+                        .into_iter()
+                        .map(|name| FileEntry {
+                            name: name.into(),
+                            path: format!("/{name}"),
+                            directory: name == "config",
+                            symlink: false,
+                            size: Some(128),
+                            modified: Some(1_700_000_000),
+                            permissions: None,
+                        })
+                        .collect();
+                    pane.files.rebuild_tree_rows(self.prefs.ui_size);
+                }
+                self.tabs.push(Tab::single(pane));
                 self.active = self.tabs.len() - 1;
                 if let Some(qa) = &mut self.qa {
                     qa.overview_fixture = true;
@@ -1002,13 +1032,7 @@ impl Workbench {
                         window,
                         cx,
                     );
-                    self.tabs.push(Tab {
-                        id: Id::new_v4(),
-                        layout: PaneLayout::single(pane.owner.session),
-                        panes: vec![pane],
-                        active: 0,
-                        scroll: ScrollHandle::new(),
-                    });
+                    self.tabs.push(Tab::single(pane));
                 }
                 self.active = self.tabs.len() - 1;
                 self.open_history(window, cx);
@@ -1311,14 +1335,39 @@ impl Workbench {
                 }
             }
 
-            Action::FocusPane { index } => {
-                if let Some(tab) = self.tabs.get_mut(self.active) {
-                    if index < tab.panes.len() {
-                        tab.active = index;
-                    }
+            Action::TabMetadataFixture { index, running } => {
+                if let Some(owner) = self
+                    .tabs
+                    .get(self.active)
+                    .and_then(|tab| tab.panes.get(index))
+                    .filter(|pane| matches!(pane.spec, SessionSpec::Local { .. }))
+                    .map(|p| p.owner)
+                {
+                    let directory = if index == 0 {
+                        "/Users/demo/native-app"
+                    } else {
+                        r"C:\Users\demo\项目"
+                    };
+                    self.event(Event::Directory(owner, directory.into()), window, cx);
+                    self.event(
+                        Event::Program(owner, running.then(|| "vim".to_owned())),
+                        window,
+                        cx,
+                    );
+                    self.event(Event::Title(owner, "demo@machine:~".into()), window, cx);
                 }
-                self.focus_active(window, cx);
-                self.changed(cx);
+            }
+            Action::QuickJump => self.open_quick_jump(window, cx),
+            Action::ToggleTerminalFocus => self.toggle_terminal_focus(window, cx),
+            Action::FocusPane { index } => {
+                if let Some(owner) = self
+                    .tabs
+                    .get(self.active)
+                    .and_then(|tab| tab.panes.get(index))
+                    .map(|pane| pane.owner)
+                {
+                    self.activate_pane(owner, window, cx);
+                }
             }
             Action::ClosePane { index } => {
                 if let Some(pane) = self.tabs.get(self.active).and_then(|t| t.panes.get(index)) {
@@ -1519,13 +1568,7 @@ impl Workbench {
                 );
                 pane.state = ConnectionState::CredentialsRequired;
                 let owner = pane.owner;
-                self.tabs.push(Tab {
-                    id: Id::new_v4(),
-                    layout: PaneLayout::single(owner.session),
-                    panes: vec![pane],
-                    active: 0,
-                    scroll: ScrollHandle::new(),
-                });
+                self.tabs.push(Tab::single(pane));
                 self.active = self.tabs.len() - 1;
                 let secret = Self::input("", "", true, window, cx);
                 let focus = secret.focus_handle(cx);
@@ -1654,6 +1697,11 @@ impl Workbench {
             Action::Open { path } => {
                 if let Some(owner) = self.active_owner() {
                     self.open_document(owner, path, crate::files::OpenIntent::Auto, window, cx);
+                }
+            }
+            Action::ClearFileSelection => {
+                if let Some(pane) = self.active_pane() {
+                    self.clear_file_selection(pane.owner, pane.files.request, window, cx);
                 }
             }
             Action::FileRow {
@@ -1968,6 +2016,12 @@ impl Workbench {
             return;
         }
         qa.last_snapshot = Instant::now();
+        let connection_toolbar: Vec<_> = qa
+            .connection_toolbar
+            .iter()
+            .copied()
+            .map(Self::qa_bounds)
+            .collect();
         let files_input_bounds = qa.files_input_bounds;
         let files_toolbar_bounds = qa.files_toolbar_bounds;
         let path = qa.directory.join("state.json");
@@ -1982,6 +2036,7 @@ impl Workbench {
             "max_offset_x":f32::from(strip.max_offset().width),
             "controls":qa.header_controls.iter().map(|(name, bounds)|
                 ((*name).to_string(), Self::qa_bounds(*bounds))).collect::<serde_json::Map<_, _>>(),
+            "session_controls":qa.session_controls.iter().copied().map(Self::qa_bounds).collect::<Vec<_>>(),
             "tabs":(0..self.tabs.len()).map(|index|strip.bounds_for_item(index).map(|mut bounds| {
                 bounds.origin += strip.offset();
                 Self::qa_bounds(bounds)
@@ -2000,6 +2055,9 @@ impl Workbench {
             serde_json::json!({"owner":pane.owner.session,"attempt":pane.owner.attempt,"output_pending":pane.terminal.as_ref().is_some_and(|t|t.read(cx).session.output_wakeup.pending()),"label":pane.spec.label(),"state":format!("{:?}",pane.state),"directory":pane.directory,"files":pane.files.entries.iter().map(|e|e.name.clone()).collect::<Vec<_>>(),"file_path":pane.files.path,"file_input":pane.files.input.read(cx).value().to_string(),"file_input_focused":pane.files.input.read(cx).focus_handle(cx).is_focused(window),"file_request":pane.files.request,"file_tree_loading":pane.files.tree_request.as_ref().map(|(_, pending)|pending.clone()),"file_tree_rows":pane.files.tree_rows.len(),"file_loading":pane.files.loading,"file_show_hidden":pane.files.show_hidden,"file_list_bounds":Self::qa_bounds(pane.files.scroll.bounds()),"file_input_bounds":files_input_bounds.map(Self::qa_bounds),"file_toolbar_bounds":files_toolbar_bounds.map(Self::qa_bounds),"file_max_y":f32::from(pane.files.scroll.max_offset().height),"file_offset_y":f32::from(pane.files.scroll.offset().y),"file_selection":pane.files.selected.iter().cloned().collect::<Vec<_>>(),"file_anchor":pane.files.selected.anchor(),"file_lead":pane.files.selected.lead(),"file_list_focused":pane.files.focus.is_focused(window),"file_error":pane.files.error,"documents":pane.documents.iter().map(|d|serde_json::json!({"path":d.original.path,"attempt":d.owner.attempt,"cursor":format!("{:?}",d.input.read(cx).cursor_position()),"focused":d.input.focus_handle(cx).is_focused(window),"dirty":d.dirty,"saving":d.saving,"revision":d.revision,"error":d.error})).collect::<Vec<_>>(),"terminal":terminal,"monitor_error":pane.monitor_error,"monitor":pane.monitor,"tool":pane.tool,"system_page":pane.monitor_page,"encoding":pane.spec.encoding()})
         }).collect::<Vec<_>>() })).collect();
         for (snapshot, tab) in tabs.iter_mut().zip(&self.tabs) {
+            snapshot["terminal_only"] = serde_json::json!(tab.terminal_only);
+            snapshot["files_visible"] =
+                serde_json::json!(!tab.terminal_only && tab.panes[tab.active].files_open);
             snapshot["viewport_max_y"] =
                 serde_json::json!(f32::from(tab.scroll.max_offset().height));
             snapshot["viewport_height"] =
@@ -2128,7 +2186,8 @@ impl Workbench {
             "scrollbar_width":10.0,
             "scrollbar_bounds":self.qa.as_ref().and_then(|qa| qa.connection_scrollbar_bounds.map(Self::qa_bounds)),
             "thumb_bounds":self.qa.as_ref().and_then(|qa| qa.connection_thumb_bounds.map(Self::qa_bounds)),
-            "add_bounds":self.qa.as_ref().and_then(|qa| qa.connection_add_bounds.map(Self::qa_bounds)),
+            "add_bounds":connection_toolbar.last(),
+            "toolbar":connection_toolbar,
             "modal_bounds":self.qa.as_ref().and_then(|qa| qa.modal_bounds.map(Self::qa_bounds)),
             "offset_y":f32::from(connection_scroll_base.offset().y),
             "max_y":f32::from(connection_scroll_base.max_offset().height),

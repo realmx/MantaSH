@@ -30,6 +30,8 @@ NOTICE_FILES = [
     "THIRD_PARTY.md",
     "docs/dependency-licenses.csv",
     "assets/LUCIDE-LICENSE",
+    "vendor/shared-library/LICENSE-MIT",
+    "vendor/shared-library/LICENSE-APACHE",
 ]
 
 
@@ -62,7 +64,7 @@ def write_notices(root: Path) -> None:
         copy_file(ROOT / name, root / "Notices" / name)
 
 
-def macos_app(stage: Path, binary: Path, version: str, target: str) -> Path:
+def macos_app(stage: Path, binary: Path, version: str, target: str, *, profile: str = "release") -> Path:
     """Assemble an ad-hoc signed, unnotarized application bundle."""
     app = stage / "MantaSH.app"
     contents = app / "Contents"
@@ -70,7 +72,7 @@ def macos_app(stage: Path, binary: Path, version: str, target: str) -> Path:
     resources = contents / "Resources"
     copy_file(binary, executable)
     executable.chmod(0o755)
-    copy_file(ROOT / "assets/mantash.icns", resources / "mantash.icns")
+    copy_file(ROOT / "assets/wings/mantash.icns", resources / "mantash.icns")
     write_notices(resources)
     information = {
         "CFBundleInfoDictionaryVersion": "6.0",
@@ -100,10 +102,13 @@ def macos_app(stage: Path, binary: Path, version: str, target: str) -> Path:
         "version": version,
         "target": target,
         "bundle_identifier": BUNDLE_ID,
-        "profile": "release",
+        "profile": profile,
         "created_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "source_revision": os.environ.get("GITHUB_SHA"),
-        "binary_sha256": digest(executable),
+        # Signing seals this resource and rewrites the Mach-O signature. The hash
+        # therefore identifies the Cargo input, not the signed executable.
+        "binary_sha256": digest(binary),
+        "binary_sha256_scope": "build-input",
         "signing": "Ad-hoc integrity signature; not Developer ID signed or Apple notarized.",
     }
     (resources / "build-info.json").write_text(
@@ -170,7 +175,7 @@ def windows_tree(stage: Path, binary: Path, version: str, target: str) -> Path:
     root = stage / "MantaSH"
     executable = root / "mantash.exe"
     copy_file(binary, executable)
-    copy_file(ROOT / "assets/mantash.ico", root / "mantash.ico")
+    copy_file(ROOT / "assets/wings/mantash.ico", root / "mantash.ico")
     write_notices(root)
     (root / "README.txt").write_text(
         "MantaSH " + version + "\n\n"

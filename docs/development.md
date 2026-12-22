@@ -4,14 +4,14 @@
 
 ## 构建环境
 
-使用 [Cargo.toml](../Cargo.toml) 声明的 Rust 1.89 或更新的兼容工具链，保留 [Cargo.lock](../Cargo.lock)，用 `--locked` 构建。产品是 Rust/GPUI 原生应用，运行不依赖 Node.js；Python 3 用于文档检查和 QA 脚本。
+使用 [Cargo.toml](../Cargo.toml) 声明的 Rust 1.89 或更新的兼容工具链，保留 [Cargo.lock](../Cargo.lock)，用 `--locked` 构建。根工程只有一个桌面程序 `mantash`，入口为 [src/main.rs](../src/main.rs)。窗口和工作台由 Rust/GPUI 原生实现。Python 3 用于文档检查和 QA。
 
 | 环境 | 要求与入口 |
 |---|---|
 | macOS | Xcode Command Line Tools 或 Xcode、Rust。GPUI 启用 `runtime_shaders`，运行时使用 Metal，调试构建无需独立 `metal` 命令；安装与人工回归见 [macOS 指南](macos.md) |
 | Windows | Rust MSVC 工具链、Visual Studio Build Tools 的 C++ 桌面组件及 Windows SDK；额外架构需对应 target 和编译工具，见 [Windows 指南](windows.md) |
 | 回环 SSH/SFTP 测试 | Unix 测试使用真实 Shell、PTY 与系统 OpenSSH `sftp-server`：macOS 为 `/usr/libexec/sftp-server`，Linux 为 `/usr/lib/openssh/sftp-server`。Windows 的 SFTP 实机检查使用明确的测试服务器 |
-| 专项工具 | 终端边界脚本需要 Node.js；真实 Vite 场景另需 npm 和已安装的 Vite CLI；截图像素核对与 LOGO 生成需要 Pillow。只有对应场景需要这些工具 |
+| 专项 QA 与资源工具 | 终端边界脚本需要 Node.js；真实 Vite 场景另需 npm 和已安装的 Vite CLI；截图像素核对与 LOGO 生成需要 Pillow。这些工具不参与应用构建和运行 |
 
 在仓库根目录构建并启动：
 
@@ -19,10 +19,11 @@
 rustc --version
 cargo --version
 cargo build --locked
+cargo test --locked --lib --bin mantash --test desktop_entry --test processes --test window_layout
 cargo run --locked
 ```
 
-源码更新后重新编译并正常退出旧实例，已打开的窗口不会自动替换。首次构建需要下载锁定依赖，缓存齐全后可加 `--offline`。默认 `desktop` feature 包含桌面程序；`--no-default-features` 可运行核心和真实协议测试，不构建 GPUI 窗口。
+默认 `desktop` 特性启用桌面程序；`--no-default-features` 可运行核心和真实协议测试，不构建 GPUI 窗口。源码更新后重新编译并正常退出旧实例，已打开的窗口不会自动替换。首次构建需要下载锁定依赖，缓存齐全后可加 `--offline`。
 
 平台辅助脚本 [check-macos.sh](../scripts/check-macos.sh) 与 [check-windows.ps1](../scripts/check-windows.ps1) 顺序执行格式、无桌面测试、桌面检查和 debug 构建；分别加 `--run` / `-Run` 可在检查后启动。它们不打包发布，也不包含下面全部基础检查，文档检查仍须单独执行。
 
@@ -65,7 +66,7 @@ cargo build --locked
 
 终端机制曾对照 iTerm2 固定提交 `ce706b849e8d07332ce36ceab6eeee511e8be2be` 的[刷新调度](https://github.com/gnachman/iTerm2/blob/ce706b849e8d07332ce36ceab6eeee511e8be2be/sources/PTYSession/iTermUpdateCadenceController.m)、[Metal 驱动](https://github.com/gnachman/iTerm2/blob/ce706b849e8d07332ce36ceab6eeee511e8be2be/sources/MetalRenderer/iTermMetalDriver.m)和[字形缓存](https://github.com/gnachman/iTerm2/blob/ce706b849e8d07332ce36ceab6eeee511e8be2be/sources/MetalRenderer/Renderers/iTermTextRenderer.mm)作机制参考；MantaSH 继续使用自身 Rust/GPUI 实现，不据此承诺相同功能、帧率或输入延迟。
 
-桌面单元测试需启用默认 feature，例如：
+桌面界面单元测试使用默认 `desktop` 特性，例如：
 
 ```sh
 cargo test --locked --lib ui::controls::tests
@@ -146,6 +147,7 @@ macOS 的 `/var` 与 `/private/var` 必须统一为解析后的路径。`stage_t
 
 | 脚本 | 启动方式与依赖 | 覆盖与限制 |
 |---|---|---|
+| [qa_workbench_macos.py](../scripts/qa_workbench_macos.py) | `python3 -B scripts/qa_workbench_macos.py --binary target/debug/mantash` | 隐藏隔离进程，无输入 `draw`；分屏专注与还原、连接库筛选、工具栏边界和中英文设置。离线样本验证文件选区、过期请求与隐藏面板，不代表真实 SSH / SFTP、鼠标或键盘验收 |
 | [qa_smoke.py](../scripts/qa_smoke.py) | 现有窗口 + fixture；部分断言待适配 | 先准备第一个标签的 10 个本地窗格、第二个已信任并认证的回环 SSH 标签；分屏、面板、SFTP 与草稿冒烟，保留旧工作页断言 |
 | [qa_accept_macos.py](../scripts/qa_accept_macos.py) | 现有窗口 + fixture；`exercise` / `restore`，部分断言待适配 | 组合输入、十窗格、文件重读/覆盖、重连后旧草稿改绑保存与干净文档重新读取和恢复场景；两阶段间实际退出并重启，编辑器工作页断言需适配当前弹窗 |
 | [qa_completion_macos.py](../scripts/qa_completion_macos.py) | 现有窗口，真实本地 Shell | 文件/中文路径/目录/命令补全、前台 Backtab、组合输入保护及表单导航 |
@@ -206,15 +208,18 @@ Windows 标题栏空白拖动达到阈值后释放捕获并投递 `WM_SYSCOMMAND
 
 ## 依赖与本地补丁
 
-新增或升级依赖先核对功能必要性、平台支持、最低 Rust 和许可证，更新锁文件、[第三方说明](../THIRD_PARTY.md)及 [dependency-licenses.csv](dependency-licenses.csv)。[dependency_licenses.py](../scripts/dependency_licenses.py) 提供清单生成入口。SSH 使用 `russh >= 0.63.2`，Windows 间接 `pageant` 锁定 0.2.3；安全修复要求 Rust 1.89，正式产品不启动 SSH 服务端或连接 Pageant 代理。
+新增或升级依赖先核对功能必要性、平台支持、最低 Rust 版本和许可证，更新锁文件、[第三方说明](../THIRD_PARTY.md)及[许可清单](dependency-licenses.csv)。当前锁定的 SSH 客户端依赖是 `russh` 0.65.1，Windows 间接依赖 `pageant` 0.2.5；正式产品不启动 SSH 服务端或连接 Pageant 代理。
 
-`Cargo.toml` 的 `[patch.crates-io]` 有两项本地补丁，升级前阅读其说明并验证相关调用：
+构建后可用 `cargo metadata --locked --all-features --format-version 1 > target/metadata.json` 导出依赖信息，再用 `python3 scripts/dependency_licenses.py target/metadata.json` 生成清单。生成规则见 [dependency_licenses.py](../scripts/dependency_licenses.py)。
+
+`Cargo.toml` 的 `[patch.crates-io]` 有三项本地补丁，升级前阅读其说明并验证相关调用：
 
 | 补丁 | 范围与移除条件 |
 |---|---|
 | [taffy-compat](../vendor/taffy-compat/README.md) | 保持 GPUI 所需 0.9.0 包身份，转导出固定提交的 Taffy 0.9.2，采用修复的 grid 1.x；GPUI 接受修复版后移除 |
+| [shared_library](../vendor/shared-library/MANTASH-PATCH.md) | 仅修正动态载入 ConPTY 的 Win32 调用约定；上游使用系统 ABI 后移除，须重新验证 i686 |
 | [gpui-component](../vendor/gpui-component/MANTASH-PATCH.md) | 0.5.1 的显式编辑事务、选区/滚动恢复、撤销分组，以及按钮按 variant 使用 hover 前景；上游提供等价 API 后移除对应补丁，保留说明与许可证 |
 
-Logo 几何与配色统一维护在 [generate_logo.py](../scripts/generate_logo.py)，由它生成 assets 中的 SVG、PNG、ICO 和 ICNS；资源规范及复现检查见[设计规范](design.md#品牌资源)。本地验包用 [package_release.py](../scripts/package_release.py)，DMG 验证用 [verify_macos_dmg.py](../scripts/verify_macos_dmg.py)。版本、runner 构建、签名及 [release_version.py](../scripts/release_version.py) 等发布脚本统一见[发布文档](release.md)，不把打包或 Actions 构建当作目标平台人工通过。
+[generate_wings.py](../scripts/generate_wings.py) 生成 `assets/wings/` 下的双翼 PNG、ICO 和 ICNS；[generate_logo.py](../scripts/generate_logo.py) 仅用于保留的折峰资源；资源规范及复现检查见[设计规范](design.md#品牌资源)。本地验包用 [package_release.py](../scripts/package_release.py)，DMG 验证用 [verify_macos_dmg.py](../scripts/verify_macos_dmg.py)。版本、runner 构建、签名及 [release_version.py](../scripts/release_version.py) 等发布脚本统一见[发布文档](release.md)，不把打包或 Actions 构建当作目标平台人工通过。
 
 开始修改前确认工作区已有改动与授权范围；代码沿用架构边界，新增文案进入 `src/ui/i18n.rs`，控件走统一包装层及 `theme::SPACE_*`。按功能维护文档和提交要求见[贡献指南](../CONTRIBUTING.md)，自动化协作者遵守 [AGENTS.md](../AGENTS.md)。

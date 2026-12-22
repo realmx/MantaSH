@@ -225,7 +225,7 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
-            theme: Theme::Day,
+            theme: Theme::Night,
             follow_system_theme: false,
             system_theme: None,
             mouse_reporting: true,

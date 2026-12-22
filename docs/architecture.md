@@ -1,6 +1,6 @@
 # 架构与数据流
 
-MantaSH 是原生 Rust/GPUI 桌面应用。GPUI 管理视图、焦点与绘制；后台服务负责 PTY、SSH/SFTP、文件、数据库和凭据操作，通过类型化事件回到界面。默认 `desktop` feature 提供桌面入口，`--no-default-features` 保留业务模型和真实协议服务。
+MantaSH 是原生 Rust/GPUI 桌面应用。根工程的默认 `desktop` 特性启用唯一的可执行程序 `mantash`，入口为 [src/main.rs](../src/main.rs)。GPUI 管理窗口、视图、焦点与绘制；后台服务负责 PTY、SSH/SFTP、文件、数据库和凭据操作，通过类型化事件回到界面。`--no-default-features` 保留业务模型和真实协议服务，不构建桌面窗口。
 
 本文说明模块、状态归属和关键实现约束。产品行为见[功能说明](features.md)与[用户手册](user-guide.md)，界面规格见[设计规范](design.md)，持久化格式见[数据文档](data.md)，构建和验证入口见[开发指南](development.md)。
 
@@ -13,6 +13,7 @@ MantaSH 是原生 Rust/GPUI 桌面应用。GPUI 管理视图、焦点与绘制�
 | 工作区与会话模型 | `model.rs`：`Owner`、`SessionSpec`、`Preferences`、`SavedTab`、`SavedPane`、`TransferRecord`；`layout.rs`：`PaneLayout` 与工具面板宽度计算 |
 | 后台调度与事件 | `services.rs`：`Backend`、`Session`；`events.rs`：`Event`；`services/metadata.rs`：`Mutation`、`Receipt` 与元数据 FIFO |
 | 存储与连接资料 | `storage.rs`：`Database`；`storage/migration.rs`：备份与迁移；`connections.rs`：CSV 预览、合并、导出及密码写入重试 |
+| 试用库与快速跳转 | `host_import.rs`：用户选取单库后的只读字段投影；`ui/quick.rs`：按标签和资料 UUID 定位，临时地址不走保存凭据和工作区恢复 |
 | SSH 与凭据 | `ssh.rs`：握手、主机验证、密码认证和通道；`credentials.rs`：`SecretStore`、一次性凭据回复；`vault.rs`：`LocalVault` |
 | 终端 | `terminal.rs`：`TerminalBuffer` 与 ANSI 网格；`terminal_io.rs`：`OutputWakeup`、PTY 尺寸提交、输入增量；`terminal_paint.rs`：稀疏绘制数据；`ui/terminal_view.rs`：原生输入和网格视图 |
 | Shell 元数据与历史 | `integration.rs`：Shell 集成；`titles.rs`：标题；`command_cursor.rs`：提示符定位；`model/history.rs`：`HistoryItem`、`HistoryCatalog`；`ui/history.rs`：固定提交目标 |
@@ -25,6 +26,8 @@ MantaSH 是原生 Rust/GPUI 桌面应用。GPUI 管理视图、焦点与绘制�
 ## 归属、请求与版本
 
 界面保存运行会话的参数快照，后台结果始终回到发起操作时的对象。当前标签、列表位置和显示名称不能替代身份。
+
+本地标签使用 `titles::session_label`，只消费活动窗格的目录和程序名，任意 OSC 窗口标题只留作清理后的悬停信息。Windows 在 ConPTY 转换私有 OSC 时使用仅限本地会话的带随机标识的标准标题事件补充目录信息；它不参与历史入库。终端输入锁在 `Session::input` 和前端入口双重检查，协议自动应答独立传送。
 
 | 标识 | 约束 |
 |---|---|

@@ -122,6 +122,7 @@ impl Workbench {
                     view.session.owner == target.owner
                         && !view.session.cancel.is_cancelled()
                         && view.connected
+                        && !view.session.input_locked()
                         && view
                             .session
                             .terminal
@@ -319,68 +320,67 @@ impl Workbench {
                                 let run = entry.command.clone();
                                 let insert = entry.command.clone();
                                 let selected = view.selected.contains(&id);
-                                div()
-                                    .id(("history-row", id.as_u128() as u64))
-                                    .w_full()
-                                    .flex()
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .gap(px(theme::SPACE_SMALL))
-                                    .py(px(theme::SPACE_SMALL))
-                                    .border_b_1()
-                                    .border_color(p.border)
-                                    .bg(if selected { p.selected } else { p.surface })
-                                    .hover(move |style| {
-                                        style.bg(if selected { p.selected } else { p.tab_hover })
-                                    })
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                            if this.history_target() != Some(target) {
-                                                return;
-                                            }
-                                            let visible = this
-                                                .visible_history(scope, cx)
-                                                .iter()
-                                                .map(|entry| entry.id)
-                                                .collect::<Vec<_>>();
-                                            this.history_views[scope.index()].select(
-                                                &visible,
-                                                id,
-                                                event.modifiers.shift,
-                                                event.modifiers.control || event.modifiers.platform,
-                                            );
-                                            cx.notify();
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    // Command text wraps; copy/run stay in a fixed trailing column.
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .font_family(self.prefs.terminal_font.clone())
-                                            .text_size(px(self.prefs.ui_size))
-                                            .line_height(relative(1.3))
-                                            .whitespace_normal()
-                                            .child(entry.command.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_shrink_0()
-                                            .items_center()
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation()
-                                            })
-                                            .child(
-                                                self.icon_button(
-                                                    ("copy-history", id.as_u128() as u64),
-                                                    "copy",
-                                                    IconName::Copy,
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                controls::Button::selectable_row(
+                                    ("history-row", id.as_u128() as u64),
+                                    p,
+                                    selected,
+                                )
+                                .w_full()
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(theme::SPACE_SMALL))
+                                .py(px(theme::SPACE_SMALL))
+                                .border_b_1()
+                                .border_color(p.border)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                        if this.history_target() != Some(target) {
+                                            return;
+                                        }
+                                        let visible = this
+                                            .visible_history(scope, cx)
+                                            .iter()
+                                            .map(|entry| entry.id)
+                                            .collect::<Vec<_>>();
+                                        this.history_views[scope.index()].select(
+                                            &visible,
+                                            id,
+                                            event.modifiers.shift,
+                                            event.modifiers.control || event.modifiers.platform,
+                                        );
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                // Command text wraps; copy/run stay in a fixed trailing column.
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .font_family(self.prefs.terminal_font.clone())
+                                        .text_size(px(self.prefs.ui_size))
+                                        .line_height(relative(1.3))
+                                        .whitespace_normal()
+                                        .child(entry.command.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .child(
+                                            self.icon_button(
+                                                ("copy-history", id.as_u128() as u64),
+                                                "copy",
+                                                IconName::Copy,
+                                            )
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
                                                     if this.history_target() != Some(target) {
                                                         return;
@@ -390,29 +390,27 @@ impl Workbench {
                                                     );
                                                     this.notice = Some(this.t("copied").into());
                                                     cx.notify();
-                                                })),
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            self.icon_button(
+                                                ("insert-history", id.as_u128() as u64),
+                                                "insert",
+                                                IconName::ArrowDown,
                                             )
-                                            .child(
-                                                self.icon_button(
-                                                    ("insert-history", id.as_u128() as u64),
-                                                    "insert",
-                                                    IconName::ArrowDown,
-                                                )
-                                                .disabled(!can_insert)
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        cx.stop_propagation();
-                                                        this.insert_history(
-                                                            target, &insert, window, cx,
-                                                        );
-                                                    },
-                                                )),
-                                            )
-                                            .child(
-                                                self.button(
-                                                    ("run-history", id.as_u128() as u64),
-                                                    "",
-                                                )
+                                            .disabled(!can_insert)
+                                            .on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.insert_history(
+                                                        target, &insert, window, cx,
+                                                    );
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            self.button(("run-history", id.as_u128() as u64), "")
                                                 .svg_icon("mantash-play.svg")
                                                 .ghost()
                                                 .primary()
@@ -426,8 +424,8 @@ impl Workbench {
                                                         );
                                                     },
                                                 )),
-                                            ),
-                                    )
+                                        ),
+                                )
                             }))
                             .child(
                                 canvas(

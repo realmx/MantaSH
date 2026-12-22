@@ -16,6 +16,8 @@
 #endif
 
 [Setup]
+; ConPTY requires Windows 10 1809 or newer.
+MinVersion=10.0.17763
 AppId={{A7A17D44-0650-46A4-ACD0-1B2F1DB83026}
 AppName={#AppName}
 AppVersion={#AppVersion}

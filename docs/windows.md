@@ -4,7 +4,9 @@ Windows x86、x64 和 ARM64 的公开包为未签名 Inno Setup 安装器，可�
 
 ## 环境与构建
 
-在 Windows 上安装 Rust 1.89 或更新版本的 MSVC 工具链、Visual Studio Build Tools 的“使用 C++ 的桌面开发”组件及 Windows SDK。x86/ARM64 目标另需对应 target 和编译工具；有 PowerShell 7 时程序优先使用，否则回退系统 PowerShell，再回退 CMD。无需 Node.js 或浏览器前端。
+终端依赖系统 ConPTY，安装器要求 Windows 10 1809（构建 17763）或以上。窗口、标题栏、分屏和终端均由 Rust/GPUI 原生绘制。窗口操作使用 `Ctrl+Shift+0`，系统占用该组合时可用 `Ctrl+Shift+P`。分数 DPI 工作区使用逻辑尺寸约束，初始窗口与最小尺寸一起限制在所选显示器范围内。
+
+在 Windows 上安装 Rust 1.89 或更新版本的 MSVC 工具链、Visual Studio Build Tools 的“使用 C++ 的桌面开发”组件及 Windows SDK。x86/ARM64 目标另需对应 target 和编译工具；有 PowerShell 7 时程序优先使用，否则回退系统 PowerShell，再回退 CMD。
 
 保留源码、`Cargo.lock`、`assets/`、`docs/`、`scripts/`、`packaging/` 和 `vendor/`，不复制本地 `target/`、`dist/`、数据库或凭据。在项目根目录的 PowerShell 中：
 
@@ -20,7 +22,11 @@ rustup show active-toolchain
 
 设置中发现的 Git Bash 安装路径按 Windows 原生目录分隔符显示，例如 `C:\Program Files\Git\bin\bash.exe`；旧版本保存的混合分隔符路径仍可启动并匹配当前选项。本地 Git Bash 使用默认提示符时，移除标题控制序列后的起始空行，保留用户名、颜色、目录、Git 分支和 `$` 前的换行。自定义 Git 提示符文件及不匹配默认前缀的提示符保持原样；不修改用户配置文件，也不影响 SSH 或其他 Shell。相关脚本回归可在 macOS 上运行，Windows ConPTY 与原生窗口间距仍需实机验收。
 
-`build.rs` 将 `assets/mantash.ico` 以资源 ID `1` 嵌入 Windows 桌面 EXE，供 GPUI 窗口、任务栏、文件图标、快捷方式和卸载项使用；安装器使用同一 ICO。Windows runner 在打包前检查实际 EXE 中的图标资源，缺失时停止打包。已有快捷方式的显示仍需按下表实机验收。
+本地标签取当前窗格的最后一级目录，运行时显示 `程序 · 目录`，盘符根如 `C:\` 保留；CMD 提示符提供目录，PowerShell 的可用程序信息受 PSReadLine 配置影响，Git Bash 使用 Shell 报告。没有可靠信息时显示当前 Shell 名称。SSH 标签固定显示资料名，无名称时显示地址和非默认端口。
+
+Windows x86 的 ConPTY 调用必须使用 Win32 系统 ABI。详见[本地补丁](../vendor/shared-library/MANTASH-PATCH.md)。CI 对 Windows 原生程序运行桌面与 ConPTY 测试；x86、x64、ARM64 的目标编译检查和真实桌面手动验收须分别记录。
+
+`build.rs` 将 [双翼 ICO](../assets/wings/mantash.ico) 以资源 ID `1` 嵌入 Windows 桌面 EXE，供 GPUI 窗口、任务栏、文件图标、快捷方式和卸载项使用；安装器使用同一 ICO。Windows runner 在打包前检查实际 EXE 中的图标资源，缺失时停止打包。已有快捷方式的显示仍需按下表实机验收。
 
 ## 隔离运行
 

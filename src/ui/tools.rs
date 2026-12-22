@@ -7,31 +7,72 @@ use crate::{
 use gpui_component::IconName;
 use gpui_component::menu::ContextMenuExt;
 
-/// File-list context-menu actions. Each carries its owning pane so a menu left
-/// open across a tab switch still acts on the pane it was opened from.
-macro_rules! file_menu_actions {
-    ($($name:ident),* $(,)?) => {
-        $(
-            #[derive(Clone, PartialEq, serde::Deserialize, gpui::Action)]
-            #[action(namespace = mantash, no_json)]
-            pub(super) struct $name {
-                pub owner: Owner,
-            }
-        )*
-    };
+const FILE_PATH_MIN: f32 = 80.;
+/// Header geometry and row contents share this list, including the five gaps.
+const FILE_ROW_ACTIONS: [(&str, &str, FileAction); 6] = [
+    ("preview", "icons/eye.svg", FileAction::Preview),
+    ("rename", "icons/pencil.svg", FileAction::Rename),
+    ("copy", "icons/copy.svg", FileAction::Copy),
+    ("move", "icons/scissors.svg", FileAction::Move),
+    ("download", "icons/download.svg", FileAction::Download),
+    ("delete", "icons/trash-2.svg", FileAction::Delete),
+];
+
+fn can_preview(entry: &FileEntry) -> bool {
+    !entry.directory && entry.size.is_none_or(|size| size <= files::EDIT_LIMIT)
 }
-file_menu_actions!(
-    FileMenuPreview,
-    FileMenuEdit,
-    FileMenuDownload,
-    FileMenuCopy,
-    FileMenuMove,
-    FileMenuPaste,
-    FileMenuCancelClipboard,
-    FileMenuRename,
-    FileMenuDelete,
-    FileMenuMkdir
-);
+
+fn file_action_size(ui: f32) -> f32 {
+    (ui + 6.).clamp(20., 26.)
+}
+
+fn file_action_width(ui: f32) -> f32 {
+    let count = FILE_ROW_ACTIONS.len() as f32;
+    file_action_size(ui) * count + theme::SPACE_SMALL * (count - 1.)
+}
+
+/// Budget for all six persistent tools plus clear/delete, not just the visible
+/// ones. A range growing by one digit must not move a row under the pointer.
+fn file_toolbar_width(ui: f32, max_count: &str, paste: Option<&str>) -> f32 {
+    let side = file_action_size(ui);
+    let base = FILE_PATH_MIN
+        + side * 8.
+        + theme::SPACE_CONTROL * 3. // panel insets and count padding
+        + theme::SPACE_SMALL * 11. // gaps within and between the groups
+        + 1. // divider
+        + estimate_text_width(max_count, ui);
+    base + paste.map_or(0., |label| {
+        // Paste icon, full localized label, cancel button and group spacing.
+        estimate_text_width(label, ui)
+            + side * 2.
+            + theme::SPACE_SECTION * 2.
+            + theme::SPACE_CONTROL
+    })
+}
+
+/// Popup actions are deferred. Share a single snapshot across all menu entries,
+/// including selection, directory and the exact clipboard generation.
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = mantash, no_json)]
+pub(super) struct FileMenuAction {
+    target: std::sync::Arc<FileSnapshot>,
+    clipboard: Option<Id>,
+    command: FileCommand,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum FileCommand {
+    Preview,
+    Edit,
+    Download,
+    Copy,
+    Move,
+    Paste,
+    CancelClipboard,
+    Rename,
+    Delete,
+    Mkdir,
+}
 
 impl FileTool {
     /// Rebuild the flat visible-row index used by the virtualized directory tree.
@@ -57,13 +98,13 @@ impl FileTool {
             // overestimated and showed a phantom horizontal scrollbar.
             *max_width = (*max_width).max(
                 depth as f32 * 14.
-                    + 4.
+                    + theme::SPACE_SMALL
                     + (ui_size + 2.)
-                    + 4.
+                    + theme::SPACE_SMALL
                     + ui_size
-                    + 4.
+                    + theme::SPACE_SMALL
                     + estimate_text_width(name, ui_size)
-                    + 4.,
+                    + theme::SPACE_SMALL,
             );
             if !expanded.contains(path) {
                 return;
@@ -110,34 +151,45 @@ impl FileTool {
         self.tree_rows = std::rc::Rc::new(rows);
         self.tree_content_w = max_width;
     }
-    /// Range selection and select-all always follow the displayed, filtered order.
-    fn visible_paths(&self) -> Vec<String> {
+    /// Rendering, keyboard navigation and action counts must use the same filter.
+    fn visible_entries(&self) -> impl Iterator<Item = &FileEntry> {
         self.entries
             .iter()
             .filter(|entry| self.show_hidden || !entry.name.starts_with('.'))
+    }
+    fn selected_entries(&self) -> impl Iterator<Item = &FileEntry> {
+        self.visible_entries()
+            .filter(|entry| self.selected.contains(&entry.path))
+    }
+    /// Range selection and select-all always follow the displayed, filtered order.
+    fn visible_paths(&self) -> Vec<String> {
+        self.visible_entries()
             .map(|entry| entry.path.clone())
             .collect()
     }
     /// Batch targets keep display order and cannot include a hidden or removed row.
     fn selected_paths(&self) -> Vec<String> {
-        self.visible_paths()
-            .into_iter()
-            .filter(|path| self.selected.contains(path))
+        self.selected_entries()
+            .map(|entry| entry.path.clone())
             .collect()
     }
     /// Editing is offered only for files: exactly one selected entry and it
     /// must not be a directory. Resolved fresh at click time like the other
     /// menu handlers so a stale menu cannot edit a changed selection.
     pub(super) fn edit_target(&self) -> Option<String> {
-        let paths = self.selected_paths();
-        if paths.len() != 1 {
-            return None;
-        }
-        self.entries
-            .iter()
-            .find(|entry| entry.path == paths[0])
-            .filter(|entry| !entry.directory)
-            .map(|entry| entry.path.clone())
+        let mut selected = self.selected_entries();
+        let entry = selected.next()?;
+        (!entry.directory && selected.next().is_none()).then(|| entry.path.clone())
+    }
+}
+
+impl Pane {
+    /// While navigating, the previous rows remain painted but are not live targets.
+    fn file_listing_ready(&self) -> bool {
+        self.state == ConnectionState::Connected
+            && self.files.loaded
+            && !self.files.loading
+            && self.files.request.is_some()
     }
 }
 
@@ -150,6 +202,189 @@ pub(super) fn estimate_text_width(text: &str, size: f32) -> f32 {
 }
 
 impl Workbench {
+    /// Navigation can recover a failed load, but must not act on a detached
+    /// panel, a replaced listing, or behind a modal / terminal-only view.
+    fn file_panel(&self, owner: Owner, request: Option<Id>) -> Option<&Pane> {
+        if self.modal.is_some() || self.terminal_only() {
+            return None;
+        }
+        self.active_pane().filter(|pane| {
+            pane.owner == owner
+                && (pane.files_open || pane.tool == Some(Tool::Files))
+                && pane.state == ConnectionState::Connected
+                && pane.files.request == request
+        })
+    }
+    /// Selection and focus also require a successfully loaded, idle listing.
+    fn live_file_list(&mut self, owner: Owner, request: Option<Id>) -> Option<&mut FileTool> {
+        self.file_panel(owner, request)
+            .filter(|pane| pane.file_listing_ready())?;
+        Some(&mut self.active_pane_mut()?.files)
+    }
+    /// Read the selection after the row has handled the right click, then freeze it.
+    fn file_context_menu(
+        &self,
+        menu: gpui_component::menu::PopupMenu,
+        owner: Owner,
+        listing_request: Option<Id>,
+    ) -> gpui_component::menu::PopupMenu {
+        let Some(pane) = self.file_panel(owner, listing_request) else {
+            return menu;
+        };
+        let target = std::sync::Arc::new(FileSnapshot::capture(pane, pane.files.selected_paths()));
+        let buffer = pane.files.clipboard.as_ref().filter(|c| c.owner == owner);
+        let clipboard = buffer.map(|c| c.mode);
+        let busy = !pane.file_listing_ready();
+        let count = target.paths.len();
+        let edit = pane.files.edit_target();
+        let editable = edit.is_some();
+        let previewable = edit.is_some_and(|path| {
+            pane.files
+                .entries
+                .iter()
+                .any(|entry| entry.path == path && can_preview(entry))
+        });
+        let action = |command| {
+            Box::new(FileMenuAction {
+                command,
+                target: target.clone(),
+                clipboard: buffer.map(|c| c.id),
+            })
+        };
+        let can_paste = clipboard.is_some();
+        // A pending move pastes as "Move here", never as a copy.
+        let paste_label = if clipboard == Some(ClipboardMode::Move) {
+            self.t("move_here")
+        } else {
+            self.t("paste")
+        };
+        let cancel_label = if clipboard == Some(ClipboardMode::Move) {
+            self.t("cancel_move")
+        } else {
+            self.t("cancel_copy")
+        };
+        let no_targets = count == 0;
+        let multi = count != 1;
+        menu.menu_with_disabled(
+            self.t("preview").to_string(),
+            action(FileCommand::Preview),
+            !previewable || busy,
+        )
+        .menu_with_disabled(
+            self.t("edit").to_string(),
+            action(FileCommand::Edit),
+            !editable || busy,
+        )
+        .menu_with_disabled(
+            self.t("download").to_string(),
+            action(FileCommand::Download),
+            no_targets || busy,
+        )
+        .menu_with_disabled(
+            self.t("copy").to_string(),
+            action(FileCommand::Copy),
+            no_targets || busy,
+        )
+        .menu_with_disabled(
+            self.t("move").to_string(),
+            action(FileCommand::Move),
+            no_targets || busy,
+        )
+        .menu_with_disabled(
+            paste_label.to_string(),
+            action(FileCommand::Paste),
+            !can_paste || busy,
+        )
+        .when(can_paste, |menu| {
+            menu.menu(
+                cancel_label.to_string(),
+                action(FileCommand::CancelClipboard),
+            )
+        })
+        // Destructive actions follow the safe file
+        // operations; refresh remains in the toolbar.
+        .menu_with_disabled(
+            self.t("mkdir").to_string(),
+            action(FileCommand::Mkdir),
+            busy,
+        )
+        .separator()
+        .menu_with_disabled(
+            self.t("rename").to_string(),
+            action(FileCommand::Rename),
+            multi || no_targets || busy,
+        )
+        .menu_element_with_disabled(action(FileCommand::Delete), no_targets || busy, {
+            let label = self.t("delete").to_string();
+            let color = theme::Palette::new(self.prefs.effective_theme());
+            move |_, _| {
+                div()
+                    .text_color(if no_targets || busy {
+                        color.muted
+                    } else {
+                        color.buttons.danger.ink
+                    })
+                    .child(label.clone())
+            }
+        })
+    }
+
+    /// Never retarget an open context menu to newly selected files, a different
+    /// directory, a hidden panel or a clipboard replaced while the menu was open.
+    pub(super) fn perform_file_menu(
+        &mut self,
+        action: &FileMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = action.target.owner;
+        let Some(pane) = self
+            .file_panel(owner, action.target.listing)
+            .filter(|pane| pane.file_listing_ready())
+        else {
+            return;
+        };
+        if FileSnapshot::capture(pane, pane.files.selected_paths()) != *action.target
+            || pane.files.clipboard.as_ref().map(|c| c.id) != action.clipboard
+        {
+            return;
+        }
+        match action.command {
+            FileCommand::Preview | FileCommand::Edit => {
+                if let Some(path) = pane.files.edit_target() {
+                    let intent = if action.command == FileCommand::Preview {
+                        OpenIntent::Preview
+                    } else {
+                        OpenIntent::Edit
+                    };
+                    self.open_document(owner, path, intent, window, cx);
+                }
+            }
+            FileCommand::Download => self.choose_transfer(owner, false, true, window, cx),
+            FileCommand::Copy => self.mark_file_selection(owner, ClipboardMode::Copy, cx),
+            FileCommand::Move => self.mark_file_selection(owner, ClipboardMode::Move, cx),
+            FileCommand::Paste => self.paste_file_clipboard(owner, cx),
+            FileCommand::CancelClipboard => self.cancel_file_clipboard(owner, cx),
+            FileCommand::Rename => self.file_name_form(owner, true, window, cx),
+            FileCommand::Delete => self.review_file_delete(owner, window, cx),
+            FileCommand::Mkdir => self.file_name_form(owner, false, window, cx),
+        }
+    }
+
+    /// Escape, blank space and the count control all restore keyboard navigation.
+    pub(super) fn clear_file_selection(
+        &mut self,
+        owner: Owner,
+        request: Option<Id>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(list) = self.live_file_list(owner, request) {
+            list.selected.clear();
+            list.focus.focus(window);
+            cx.notify();
+        }
+    }
     /// Reject clicks from a replaced listing or another pane before changing selection or opening.
     pub(super) fn file_row_action(
         &mut self,
@@ -162,34 +397,19 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_owner() != Some(owner) {
-            return;
-        }
-        let Some(pane) = self.pane_mut(owner) else {
+        let Some(list) = self.live_file_list(owner, request) else {
             return;
         };
-        // Accept both the legacy right-panel tool and the bottom files panel;
-        // the 2026-09-20 layout keeps files in the bottom panel where
-        // `pane.tool` is None, which used to silently drop every selection.
-        if (pane.tool != Some(Tool::Files) && !pane.files_open)
-            || pane.files.request != request
-            || pane.files.loading
-            || !pane.files.loaded
-        {
+        let visible = list.visible_paths();
+        if !list.selected.click(&visible, path, range, additive) {
             return;
         }
-        let visible = pane.files.visible_paths();
-        if !pane.files.selected.click(&visible, path, range, additive) {
-            return;
-        }
-        pane.files.focus.focus(window);
-        let directory = pane
-            .files
-            .entries
-            .iter()
-            .find(|entry| entry.path == path)
-            .is_some_and(|entry| entry.directory);
+        list.focus.focus(window);
         if open && !range && !additive {
+            let directory = list
+                .entries
+                .iter()
+                .any(|entry| entry.path == path && entry.directory);
             if directory {
                 self.navigate(owner, Some(path.to_owned()), cx);
             } else {
@@ -204,11 +424,10 @@ impl Workbench {
         }
         cx.notify();
     }
-    /// Keep the removed checkbox's select-all capability in the menu and keyboard scope.
-    pub(super) fn select_all_files(&mut self, owner: Owner, cx: &mut Context<Self>) {
-        if let Some(pane) = self.pane_mut(owner).filter(|p| !p.files.loading) {
-            let visible = pane.files.visible_paths();
-            pane.files.selected.select_all(&visible);
+    fn select_all_files(&mut self, owner: Owner, request: Option<Id>, cx: &mut Context<Self>) {
+        if let Some(list) = self.live_file_list(owner, request) {
+            let visible = list.visible_paths();
+            list.selected.select_all(&visible);
             cx.notify();
         }
     }
@@ -248,7 +467,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(pane) = self.pane(owner).filter(|p| !p.files.loading) else {
+        let Some(pane) = self.active_pane().filter(|pane| {
+            self.file_panel(owner, pane.files.request).is_some() && pane.file_listing_ready()
+        }) else {
             return;
         };
         let paths = pane.files.selected_paths();
@@ -941,34 +1162,33 @@ impl Workbench {
             return div().into_any_element();
         };
         let owner = pane.owner;
-        let selected = pane.files.selected.len();
-        div()
-            .flex()
-            // The row must claim the full panel width explicitly: without it
-            // the flex_1 path host never receives free space and collapses to
-            // its content width (the pre-existing broken path display).
-            .w(px(f32::from(self.body_bounds.size.width).max(240.)))
-            .items_center()
-            .gap(px(4.))
-            // Toolbar insets: 8px left/right and 4px below; the 4px above
-            // the elements lives in the drag strip's surface (the strip is
-            // the toolbar's visual top edge), keeping top and bottom visual
-            // spacing symmetric. Elements stay vertically centered.
-            .px(px(theme::SPACE_CONTROL))
-            .pb(px(theme::SPACE_SMALL))
-            // The toolbar never yields its height to the list: a short panel
-            // must squeeze the rows, not swallow the path input.
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(p.border)
+        let request = pane.files.request;
+        let connected = pane.state == ConnectionState::Connected;
+        let ready = pane.file_listing_ready();
+        let ui = self.prefs.ui_size;
+        let side = file_action_size(ui);
+        let width = f32::from(self.body_bounds.size.width).max(240.);
+        let icon = |id: &'static str| self.button(id, "").ghost().size(px(side)).px_0();
+        let divider = || div().flex_none().w(px(1.)).h(px(ui)).bg(p.border);
+        let row = |id: &'static str| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .w_full()
+                .h(px(self.input_height()))
+                .gap(px(theme::SPACE_SMALL))
+                .overflow_x_scroll()
+        };
+        let navigation = row("files-navigation")
             .child(
-                self.button("parent-dir", "")
-                    .disabled(pane.state != ConnectionState::Connected)
+                icon("parent-dir")
+                    .disabled(!connected || pane.files.path == "/")
                     .icon(IconName::ChevronUp)
-                    .ghost()
                     .tooltip(self.t("parent"))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(p) = this.pane(owner) {
+                        if let Some(p) = this.file_panel(owner, request) {
                             this.navigate(owner, Some(files::parent(&p.files.path)), cx);
                         }
                     })),
@@ -980,24 +1200,20 @@ impl Workbench {
                 let host = div()
                     .id("path-host")
                     .flex_1()
-                    .min_w(px(80.))
+                    .min_w(px(FILE_PATH_MIN))
                     .h(px(self.input_height()))
                     .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                         if event.keystroke.key.as_str() == "enter"
                             && event.keystroke.modifiers == Modifiers::default()
                         {
-                            let typed = this.pane(owner).map(|p| {
-                                (
-                                    p.files.input.read(cx).value().trim().to_string(),
-                                    p.files.path.clone(),
-                                    p.files.input.clone(),
-                                )
-                            });
-                            if let Some((target, current, input)) = typed {
+                            if let Some(p) = this.file_panel(owner, request) {
+                                let input = p.files.input.clone();
+                                let target = input.read(cx).value().trim().to_string();
                                 if target.is_empty() {
                                     // An empty entry is not a directory:
                                     // keep the input mirroring the current
                                     // path instead of navigating.
+                                    let current = p.files.path.clone();
                                     input.update(cx, |s, cx| s.set_value(current, window, cx));
                                 } else {
                                     this.navigate(owner, Some(target), cx);
@@ -1006,7 +1222,11 @@ impl Workbench {
                             cx.stop_propagation();
                         }
                     }))
-                    .child(self.input_box(&pane.files.input).w_full());
+                    .child(
+                        self.input_box(&pane.files.input)
+                            .w_full()
+                            .disabled(!connected),
+                    );
                 // QA-only measure hook: reports the input host's exact
                 // painted bounds so pixel checks target the real box.
                 #[cfg(debug_assertions)]
@@ -1034,123 +1254,299 @@ impl Workbench {
             .child({
                 // Keep the button in place while loading: only its icon swaps
                 // for the spinner, so the toolbar width never shifts.
-                let refresh = self
-                    .button("refresh-files", "")
+                let refresh = icon("refresh-files")
                     .svg_icon("icons/refresh-cw.svg")
-                    .ghost()
-                    .tooltip(self.t("refresh"))
-                    .disabled(pane.state != ConnectionState::Connected || pane.files.loading);
+                    .tooltip(self.t(if pane.files.loading {
+                        "loading"
+                    } else {
+                        "refresh"
+                    }))
+                    .disabled(!connected || pane.files.loading);
                 let refresh = if pane.files.loading {
                     refresh.icon_element(self.loading_spinner())
                 } else {
                     refresh
                 };
                 refresh
-                    .on_click(cx.listener(move |this, _, _, cx| this.navigate(owner, None, cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this
+                            .file_panel(owner, request)
+                            .is_some_and(|p| !p.files.loading)
+                        {
+                            this.navigate(owner, None, cx);
+                        }
+                    }))
                     .into_any_element()
             })
             .child(
-                self.button("hidden-files", "")
+                icon("hidden-files")
                     .icon(IconName::Eye)
-                    .ghost()
+                    .disabled(!connected)
                     .selected(pane.files.show_hidden)
                     .tooltip(self.t("hidden"))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_hidden_files(owner, cx);
+                        if this.file_panel(owner, request).is_some() {
+                            this.toggle_hidden_files(owner, cx);
+                        }
+                    })),
+            );
+        let clipboard = pane
+            .files
+            .clipboard
+            .as_ref()
+            .filter(|c| c.owner == owner)
+            .map(|buffer| {
+                let (label, cancel) = if buffer.mode == ClipboardMode::Move {
+                    (self.t("move_here"), self.t("cancel_move"))
+                } else {
+                    (self.t("paste"), self.t("cancel_copy"))
+                };
+                let count = buffer.sources.len();
+                let title = format!("{label} ({count})");
+                let tooltip = format!("{label} · {count} {}", self.t("file_items"));
+                (buffer.id, title, tooltip, cancel)
+            });
+        let count_label = format!("{} {}", pane.files.entries.len(), self.t("selected"));
+        let one_line = file_toolbar_width(
+            ui,
+            &count_label,
+            clipboard.as_ref().map(|(_, title, ..)| title.as_str()),
+        );
+        let actions = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .whitespace_nowrap()
+            .gap(px(theme::SPACE_SMALL))
+            .child(
+                icon("new-directory")
+                    .disabled(!ready)
+                    .svg_icon("icons/folder-plus.svg")
+                    .tooltip(self.t("mkdir"))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        if this.live_file_list(owner, request).is_some() {
+                            this.file_name_form(owner, false, w, cx);
+                        }
                     })),
             )
             .child(
-                self.button("new-directory", "")
-                    .disabled(pane.state != ConnectionState::Connected)
-                    .svg_icon("icons/folder-plus.svg")
-                    .ghost()
-                    .primary()
-                    .tooltip(self.t("mkdir"))
-                    .on_click(
-                        cx.listener(move |this, _, w, cx| this.file_name_form(owner, false, w, cx)),
-                    ),
-            )
-            .child(
-                self.button("upload-file", "")
+                icon("upload-file")
                     .svg_icon("icons/upload.svg")
-                    .ghost()
                     .primary()
                     .tooltip(self.t("upload"))
-                    .disabled(pane.state != ConnectionState::Connected)
+                    .disabled(!ready)
                     .on_click(cx.listener(move |this, _, w, cx| {
-                        this.choose_transfer(owner, true, false, w, cx)
+                        if this.live_file_list(owner, request).is_some() {
+                            this.choose_transfer(owner, true, false, w, cx);
+                        }
                     })),
             )
             .child(
-                self.button("transfer-history", "")
+                icon("transfer-history")
                     .svg_icon("icons/arrow-down-up.svg")
-                    .ghost()
                     .tooltip(self.t("transfer"))
                     .on_click(cx.listener(move |this, _, w, cx| {
-                        this.show_modal(Modal::Transfers { owner }, w, cx)
+                        if this.file_panel(owner, request).is_some() {
+                            this.show_modal(Modal::Transfers { owner }, w, cx);
+                        }
                     })),
             )
-            .when_some(
-                pane.files
-                    .clipboard
-                    .as_ref()
-                    .filter(|clipboard| clipboard.owner == owner)
-                    .map(|clipboard| (clipboard.mode, clipboard.sources.len())),
-                |row, (mode, count)| {
-                    // The pending buffer is always visible: a labelled paste that
-                    // says whether it copies or moves, and a cancel beside it.
-                    let moving = mode == ClipboardMode::Move;
-                    let (label, cancel) = if moving {
-                        (self.t("move_here"), self.t("cancel_move"))
-                    } else {
-                        (self.t("paste"), self.t("cancel_copy"))
-                    };
-                    let blocked = pane.files.loading
-                        || !pane.files.loaded
-                        || pane.state != ConnectionState::Connected
-                        || pane.files.pending.values().any(|pending| {
-                            matches!(
-                                pending.operation,
-                                crate::services::FileOperation::Move(..)
-                                    | crate::services::FileOperation::Copy(..)
-                            )
-                        });
-                    row.child(
-                        self.button("paste-files", format!("{label} ({count})"))
+            .when_some(clipboard, |row, (id, title, tooltip, cancel)| {
+                let blocked = !ready
+                    || pane.files.pending.values().any(|pending| {
+                        matches!(
+                            pending.operation,
+                            crate::services::FileOperation::Move(..)
+                                | crate::services::FileOperation::Copy(..)
+                        )
+                    });
+                row.child(divider())
+                    .child(
+                        self.button("paste-files", title)
                             .svg_icon("icons/clipboard-paste.svg")
                             .ghost()
                             .primary()
-                            .tooltip(format!("{label} · {count} {}", self.t("file_items")))
+                            .tooltip(tooltip)
                             .disabled(blocked)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.paste_file_clipboard(owner, cx);
+                                if this.live_file_list(owner, request).is_some_and(|list| {
+                                    list.clipboard.as_ref().is_some_and(|c| c.id == id)
+                                }) {
+                                    this.paste_file_clipboard(owner, cx);
+                                }
                             })),
                     )
                     .child(
-                        self.button("cancel-file-clipboard", "")
+                        icon("cancel-file-clipboard")
                             .icon(IconName::Close)
-                            .ghost()
                             .tooltip(cancel)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.cancel_file_clipboard(owner, cx);
+                                if this.file_panel(owner, request).is_some_and(|p| {
+                                    p.files.clipboard.as_ref().is_some_and(|c| c.id == id)
+                                }) {
+                                    this.cancel_file_clipboard(owner, cx);
+                                }
                             })),
                     )
-                },
-            )
-            .when(selected > 0, |row| {
-                row.child(
-                    self.button("delete-file", "")
+            });
+        let selected = if pane.files.selected.is_empty() || !connected || !pane.files.loaded {
+            0
+        } else {
+            pane.files.selected_entries().count()
+        };
+        let selection = (selected > 0).then(|| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(theme::SPACE_SMALL))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(theme::SPACE_SMALL))
+                        .pl(px(theme::SPACE_CONTROL))
+                        .rounded(px(theme::SPACE_SMALL))
+                        .bg(p.selected)
+                        .whitespace_nowrap()
+                        .text_color(if ready { p.accent } else { p.muted })
+                        .child(format!("{selected} {}", self.t("selected")))
+                        .child(
+                            icon("clear-file-selection")
+                                .icon(IconName::Close)
+                                .disabled(!ready)
+                                .tooltip(self.t("clear_selection"))
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.clear_file_selection(owner, request, w, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    icon("delete-file")
                         .svg_icon("icons/trash-2.svg")
-                        .ghost()
                         .danger()
                         .tooltip(self.t("delete"))
-                        .disabled(pane.files.loading || pane.state != ConnectionState::Connected)
+                        .disabled(!ready)
                         .on_click(cx.listener(move |this, _, w, cx| {
-                            this.review_file_delete(owner, w, cx);
+                            if this.live_file_list(owner, request).is_some() {
+                                this.review_file_delete(owner, w, cx);
+                            }
                         })),
                 )
-            })
-            .into_any_element()
+        });
+
+        // The resize strip supplies the matching top inset. An explicit width
+        // feeds the flex path host; a very long translation can scroll intact.
+        let toolbar = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .w(px(width))
+            .bg(p.surface)
+            .gap(px(theme::SPACE_SMALL))
+            .px(px(theme::SPACE_CONTROL))
+            .pb(px(theme::SPACE_SMALL))
+            .border_b_1()
+            .border_color(p.border);
+        let toolbar = if width < one_line {
+            toolbar
+                .child(navigation.children(selection))
+                .child(row("files-operations").child(actions))
+        } else {
+            toolbar.child(
+                navigation
+                    .child(divider())
+                    .child(actions)
+                    .children(selection),
+            )
+        };
+        #[cfg(debug_assertions)]
+        let toolbar = toolbar.when(self.qa.is_some(), |d| {
+            let measure = cx.entity();
+            d.child(
+                canvas(
+                    move |bounds, _, cx| {
+                        measure.update(cx, |this, _| {
+                            if let Some(qa) = &mut this.qa {
+                                qa.files_toolbar_bounds = Some(bounds);
+                            }
+                        });
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+        });
+        toolbar.into_any_element()
+    }
+
+    /// Buttons always address their own row. An idle download or delete is neutral;
+    /// only the hovered glyph signals intent. Native buttons retain keyboard focus.
+    fn render_file_row_actions(
+        &self,
+        pane: &Pane,
+        entry: &FileEntry,
+        side: f32,
+        p: theme::Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let owner = pane.owner;
+        let request = pane.files.request;
+        let moving = pane.files.clipboard.as_ref().is_some_and(|buffer| {
+            buffer.owner == owner
+                && buffer.mode == ClipboardMode::Move
+                && buffer
+                    .sources
+                    .iter()
+                    .any(|source| source.path == entry.path)
+        });
+        let mut actions = div().flex().items_center().gap(px(theme::SPACE_SMALL));
+        for (key, icon, action) in FILE_ROW_ACTIONS {
+            let target = entry.path.clone();
+            let marked = moving && matches!(action, FileAction::Move);
+            let disabled = !pane.file_listing_ready()
+                || (matches!(action, FileAction::Preview) && !can_preview(entry));
+            let hover = if matches!(action, FileAction::Delete) {
+                p.error
+            } else {
+                p.accent
+            };
+            let button = self
+                .button(SharedString::from(format!("file-{key}-{target}")), "")
+                .ghost()
+                .size(px(side))
+                .px_0()
+                .svg_icon(icon)
+                .when(!marked && !disabled, |button| {
+                    button.icon_element(
+                        gpui::svg()
+                            .path(icon)
+                            .flex_none()
+                            .size(px((self.prefs.ui_size + 2.).min(20.)))
+                            .text_color(p.text)
+                            .group_hover("file-action", |s| s.text_color(hover)),
+                    )
+                })
+                .selected(marked)
+                .disabled(disabled)
+                .tooltip(format!("{} · {}", self.t(key), entry.name))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    if this.live_file_list(owner, request).is_some() {
+                        this.file_direct_action(owner, request, target.clone(), action, window, cx);
+                    }
+                }));
+            actions = actions.child(
+                div()
+                    .group("file-action")
+                    .flex_none()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(button),
+            );
+        }
+        actions.into_any_element()
     }
 
     pub(super) fn render_files(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1164,48 +1560,136 @@ impl Workbench {
                 .flex_col()
                 .flex_1()
                 .min_h_0()
-                .child(div().p_4().text_color(p.muted).child(self.t("ssh_only")))
+                .child(
+                    div()
+                        .p(px(theme::SPACE_SECTION))
+                        .text_color(p.muted)
+                        .child(self.t("ssh_only")),
+                )
                 .into_any_element();
         };
         let owner = pane.owner;
         let listing_request = pane.files.request;
-        let mut content = div().flex().flex_col().min_h_0().flex_1();
-        // Toolbar moved to render_files_toolbar.
-        content = content.when_some(pane.files.error.clone(), |d, error| {
-            d.child(div().px_3().py_2().text_color(p.error).child(error))
-        });
-        if let Some((link, target, directory, intent)) = &pane.files.link_target {
-            let link = link.clone();
-            let target = target.clone();
-            let directory = *directory;
-            let intent = *intent;
-            content = content.child(
-                div()
-                    .p(px(theme::SPACE_PANEL))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
+        let ui = self.prefs.ui_size;
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .min_h_0()
+            .flex_1()
+            .bg(p.surface);
+        if pane.state != ConnectionState::Connected {
+            return content
+                .p(px(theme::SPACE_PANEL))
+                .text_color(p.muted)
+                .child(self.t("files_wait_connection"))
+                .into_any_element();
+        }
+        // Keep long diagnostics and symlink paths readable without letting them
+        // consume the whole list. The only loading indicator is the refresh icon.
+        if pane.files.error.is_some() || pane.files.link_target.is_some() {
+            let mut feedback = div()
+                .id("file-feedback")
+                .flex_shrink_0()
+                .max_h(relative(0.4))
+                .overflow_y_scroll()
+                .bg(p.subtle)
+                .border_b_1()
+                .border_color(p.border)
+                .px(px(theme::SPACE_PANEL))
+                .py(px(theme::SPACE_SMALL))
+                .whitespace_normal();
+            if let Some(error) = &pane.files.error {
+                feedback = feedback.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(theme::SPACE_CONTROL))
+                        .child(
+                            gpui::svg()
+                                .path("icons/circle-alert.svg")
+                                .size(px(ui))
+                                .flex_none()
+                                .text_color(p.error),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(p.error)
+                                .child(error.clone()),
+                        ),
+                );
+            }
+            if let Some((link, target, directory, intent)) = pane.files.link_target.clone() {
+                feedback = feedback
                     .child(self.t("symlink_hint"))
                     .child(format!("{link} → {target}"))
                     .child(
                         self.button("review-link", self.t("review_target"))
+                            .disabled(!pane.file_listing_ready())
                             .on_click(cx.listener(move |this, _, w, cx| {
-                                this.show_modal(
-                                    Modal::FollowLink {
-                                        owner,
-                                        link: link.clone(),
-                                        target: target.clone(),
-                                        directory,
-                                        intent,
-                                    },
-                                    w,
-                                    cx,
-                                )
+                                if this.live_file_list(owner, listing_request).is_some() {
+                                    this.show_modal(
+                                        Modal::FollowLink {
+                                            owner,
+                                            link: link.clone(),
+                                            target: target.clone(),
+                                            directory,
+                                            intent,
+                                        },
+                                        w,
+                                        cx,
+                                    );
+                                }
                             })),
-                    ),
-            );
+                    );
+            }
+            content = content.child(feedback);
         }
-        let ui = self.prefs.ui_size;
+        // Empty states are list content, never a footer that changes the viewport.
+        let empty = if pane.files.loading || pane.files.error.is_some() {
+            None
+        } else if !pane.file_listing_ready() {
+            Some((IconName::Info, "files_not_loaded"))
+        } else if pane.files.entries.is_empty() {
+            Some((IconName::FolderOpen, "empty_directory"))
+        } else if pane.files.visible_entries().next().is_none() {
+            Some((IconName::EyeOff, "files_hidden_only"))
+        } else {
+            None
+        };
+        let empty = empty.map(|(icon, key)| {
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(theme::SPACE_CONTROL))
+                .px(px(theme::SPACE_PANEL))
+                .py(px(theme::SPACE_CONTROL))
+                .text_color(p.muted)
+                .child(
+                    gpui_component::Icon::new(icon)
+                        .size(px(ui))
+                        .text_color(p.muted),
+                )
+                .child(self.t(key))
+                .when(key == "files_hidden_only", |row| {
+                    row.child(
+                        self.button("reveal-hidden-files", self.t("hidden"))
+                            .ghost()
+                            .primary()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this
+                                    .live_file_list(owner, listing_request)
+                                    .is_some_and(|list| !list.show_hidden)
+                                {
+                                    this.toggle_hidden_files(owner, cx);
+                                }
+                            })),
+                    )
+                })
+        });
         let name_header = estimate_text_width(self.t("name"), ui);
         // Sortable headers are chromeless buttons: an always-reserved arrow slot
         // (the wrapper's icon size), the wrapper's 8px icon gap and its 1px
@@ -1244,11 +1728,11 @@ impl Workbench {
             let arrow = match direction {
                 Some(true) => gpui_component::Icon::new(IconName::ArrowDown)
                     .size(px(sort_icon))
-                    .text_color(p.text)
+                    .text_color(p.accent)
                     .into_any_element(),
                 Some(false) => gpui_component::Icon::new(IconName::ArrowUp)
                     .size(px(sort_icon))
-                    .text_color(p.text)
+                    .text_color(p.accent)
                     .into_any_element(),
                 None => div().size(px(sort_icon)).flex_none().into_any_element(),
             };
@@ -1264,40 +1748,37 @@ impl Workbench {
             .selected(direction.is_some())
             .tooltip(self.t("file_sort"))
             .icon_element(arrow)
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_file_sort(owner, column, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.file_panel(owner, listing_request).is_some() {
+                    this.toggle_file_sort(owner, column, cx);
+                }
+            }))
             .into_any_element()
         };
-        let action_size = (ui + 6.).clamp(20., 26.);
-        // Preview, rename, copy, move, download and delete: six buttons, five gaps.
-        const ROW_ACTIONS: f32 = 6.;
-        let action_w = action_size * ROW_ACTIONS + theme::SPACE_SMALL * (ROW_ACTIONS - 1.);
+        let action_size = file_action_size(ui);
+        let action_w = file_action_width(ui);
         let panel = f32::from(pane.files.scroll.bounds().size.width);
         // Fixed 4px between size → modified and modified → actions (theme::SPACE_SMALL).
         let action_gap = theme::SPACE_SMALL;
         // The modified column keeps the same gap before it as the actions column.
         let overhead = theme::SPACE_PANEL * 2. + 18. + action_gap * 2.;
-        let name_w = Some(
-            pane.files
-                .name_extra
-                .unwrap_or((panel - size_w - modified_w - action_w - overhead).max(140.))
-                .max(name_header),
-        );
-        let column_row = |prefix: &'static str,
+        let name_w = pane
+            .files
+            .name_extra
+            .unwrap_or((panel - size_w - modified_w - action_w - overhead).max(140.))
+            .max(name_header);
+        let column_row = |row: Stateful<Div>,
+                          prefix: &'static str,
                           name_cell: AnyElement,
                           second: AnyElement,
                           modified: AnyElement,
                           trailing: bool,
                           actions: AnyElement|
-         -> Div {
-            div()
-                .flex()
+         -> Stateful<Div> {
+            row.flex()
                 .items_center()
                 .px(px(theme::SPACE_PANEL))
-                .min_w(px(name_w.unwrap()
-                    + size_w
-                    + modified_w
-                    + action_w
-                    + overhead))
+                .min_w(px(name_w + size_w + modified_w + action_w + overhead))
                 .child(name_cell)
                 .child(
                     div()
@@ -1312,7 +1793,7 @@ impl Workbench {
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, _| {
                                         if let Some(pane) = this.pane_mut(owner) {
-                                            pane.files.name_extra = name_w;
+                                            pane.files.name_extra = Some(name_w);
                                         }
                                         this.resize = Some(Resize::FileName(owner));
                                     }),
@@ -1365,36 +1846,169 @@ impl Workbench {
                 )
         };
         let header = column_row(
+            div().id("file-header"),
             "file-head",
             div()
-                .w(px(name_w.unwrap_or(name_header)))
+                .w(px(name_w))
                 .flex_shrink_0()
                 .min_w(px(name_header))
                 .flex()
                 .items_center()
-                // The label sits at the column's leading edge, directly
-                // above the rows' type icons — the alignment users read as
-                // "columns line up". No leading slot, icon or padding: every
-                // offset variant placed it right of the row content.
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .child(self.t("name")),
-                )
+                // Align to the leading edge of the type icon, not the text.
+                .child(self.t("name"))
                 .into_any_element(),
             sort_header(crate::files::SortColumn::Size, "size"),
             sort_header(crate::files::SortColumn::Modified, "modified"),
             true,
             div().child(self.t("actions")).into_any_element(),
         )
-        // Stateful like the row elements: rows carry .id(...) and measurably
-        // lay their leading icon out differently from an id-less container.
-        .id("file-header")
-        .py_1()
+        .bg(p.subtle)
+        .text_color(p.muted)
+        .flex_shrink_0()
+        .py(px(theme::SPACE_SMALL))
         .border_b_1()
         .border_color(p.border);
+        let rows = pane.files.visible_entries().map(|entry| {
+            let path = entry.path.clone();
+            let selected = pane.files.selected.contains(&path);
+            let lead = selected && pane.files.selected.lead() == Some(path.as_str());
+            let size = if entry.directory {
+                "—".into()
+            } else {
+                entry.size.map_or_else(|| "—".into(), crate::monitor::bytes)
+            };
+            let kind = if entry.directory {
+                "icons/folder-closed.svg"
+            } else {
+                "icons/file.svg"
+            };
+            let tooltip = path.clone();
+            let name = div()
+                .id(SharedString::from(format!("file-name-{path}")))
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
+                })
+                .w(px(name_w))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(theme::SPACE_CONTROL))
+                .child(
+                    gpui::svg()
+                        .path(kind)
+                        .flex_none()
+                        .size(px(sort_icon))
+                        .text_color(if entry.directory { p.accent } else { p.muted }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .child(entry.name.clone()),
+                )
+                .when(entry.symlink, |cell| {
+                    cell.child(
+                        gpui::svg()
+                            .path("icons/link-2.svg")
+                            .size(px(ui))
+                            .flex_none()
+                            .text_color(p.muted),
+                    )
+                });
+            let row =
+                controls::Button::selectable_row(SharedString::from(path.clone()), p, selected)
+                    .when(!pane.file_listing_ready(), |row| {
+                        row.cursor_not_allowed().text_color(p.muted)
+                    });
+            let click_path = path.clone();
+            let rc_path = path.clone();
+            column_row(
+                row,
+                "file-body",
+                name.into_any_element(),
+                div().child(size).into_any_element(),
+                div()
+                    .child(crate::files::format_modified(entry.modified))
+                    .into_any_element(),
+                false,
+                self.render_file_row_actions(pane, entry, action_size, p, cx),
+            )
+            .py(px(theme::SPACE_SMALL))
+            // The keyboard endpoint is distinct within a range. Painting the
+            // mark out of flow leaves all four columns exactly where they were.
+            .when(lead, |row| {
+                row.relative().child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(theme::SPACE_SMALL))
+                        .bg(p.accent),
+                )
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.file_row_action(
+                        owner,
+                        listing_request,
+                        &path,
+                        event.modifiers.shift,
+                        event.modifiers.control || event.modifiers.platform,
+                        false,
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                if this.tab_strip.suppress_click.is_some() && matches!(event, ClickEvent::Mouse(_))
+                {
+                    return;
+                }
+                // Selection happened on mouse down. Only an unmodified double
+                // click or keyboard activation should open the row.
+                let modifiers = event.modifiers();
+                if matches!(event, ClickEvent::Keyboard(_))
+                    || (event.click_count() >= 2
+                        && !modifiers.shift
+                        && !modifiers.control
+                        && !modifiers.platform)
+                {
+                    this.file_row_action(
+                        owner,
+                        listing_request,
+                        &click_path,
+                        false,
+                        false,
+                        true,
+                        window,
+                        cx,
+                    );
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, window, cx| {
+                    // A right-click within the selection keeps the whole range.
+                    let Some(list) = this.live_file_list(owner, listing_request) else {
+                        return;
+                    };
+                    if !list.selected.contains(&rc_path) {
+                        let visible = list.visible_paths();
+                        if !list.selected.click(&visible, &rc_path, false, false) {
+                            return;
+                        }
+                    }
+                    list.focus.focus(window);
+                    cx.notify();
+                }),
+            )
+        });
         content = content.child(
             // Non-scrolling shell for the columns stage and its horizontal
             // indicator; the bar overlays the stage bottom edge instead of
@@ -1411,15 +2025,20 @@ impl Workbench {
                     // the rows scroll vertically beneath the header.
                     div()
                         .id("files-columns")
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_x_scroll()
-                            .track_scroll(&pane.files.scroll_x)
-                            .child(header)
-                            .child(
-                                div().relative().flex().flex_1().min_h_0().child(
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_x_scroll()
+                        .track_scroll(&pane.files.scroll_x)
+                        .child(header)
+                        .child(
+                            div()
+                                .relative()
+                                .flex()
+                                .flex_1()
+                                .min_h_0()
+                                .child(
                                     div()
                                         .id("file-list")
                                         // The explicit full height keeps the
@@ -1433,7 +2052,7 @@ impl Workbench {
                                                   _: &gpui_component::input::SelectAll,
                                                   _,
                                                   cx| {
-                                                this.select_all_files(owner, cx);
+                                                this.select_all_files(owner, listing_request, cx);
                                                 cx.stop_propagation();
                                             },
                                         ))
@@ -1441,21 +2060,21 @@ impl Workbench {
                                             move |this, event: &KeyDownEvent, window, cx| {
                                                 match event.keystroke.key.as_str() {
                                                     "up" | "down" | "home" | "end" => {
-                                                        let Some(pane) = this.pane(owner) else {
+                                                        let Some(list) = this
+                                                            .live_file_list(owner, listing_request)
+                                                        else {
                                                             return;
                                                         };
-                                                        let visible = pane.files.visible_paths();
+                                                        let visible = list.visible_paths();
                                                         if visible.is_empty() {
                                                             return;
                                                         }
                                                         let current =
-                                                            pane.files.selected.lead().and_then(
-                                                                |path| {
-                                                                    visible
-                                                                        .iter()
-                                                                        .position(|p| *path == *p)
-                                                                },
-                                                            );
+                                                            list.selected.lead().and_then(|path| {
+                                                                visible
+                                                                    .iter()
+                                                                    .position(|p| *path == *p)
+                                                            });
                                                         let last = visible.len() - 1;
                                                         let index =
                                                             match event.keystroke.key.as_str() {
@@ -1507,10 +2126,12 @@ impl Workbench {
                                                         cx.stop_propagation();
                                                     }
                                                     "escape" => {
-                                                        if let Some(pane) = this.pane_mut(owner) {
-                                                            pane.files.selected.clear();
-                                                        }
-                                                        cx.notify();
+                                                        this.clear_file_selection(
+                                                            owner,
+                                                            listing_request,
+                                                            window,
+                                                            cx,
+                                                        );
                                                         cx.stop_propagation();
                                                     }
                                                     "enter" => {
@@ -1547,198 +2168,21 @@ impl Workbench {
                                         .min_h_0()
                                         .overflow_y_scroll()
                                         .track_scroll(&pane.files.scroll)
-                                        .on_mouse_down(MouseButton::Left, {
-                                            let list_focus = pane.files.focus.clone();
+                                        .on_mouse_down(
+                                            MouseButton::Left,
                                             cx.listener(move |this, _, window, cx| {
                                                 // Only blank space reaches here; rows stop
                                                 // propagation after handling their own click.
-                                                if let Some(pane) = this.pane_mut(owner) {
-                                                    pane.files.selected.clear();
-                                                }
-                                                list_focus.focus(window);
-                                                cx.notify();
-                                            })
-                                        })
-                                        .children(
-                                            pane.files
-                                                .entries
-                                                .iter()
-                                                .filter(|e| {
-                                                    pane.files.show_hidden
-                                                        || !e.name.starts_with('.')
-                                                })
-                                                .enumerate()
-                                                .map(|(visible_index, entry)| {
-                                                    let path = entry.path.clone();
-                                                    let directory = entry.directory;
-                                                    let selected =
-                                                        pane.files.selected.contains(&path);
-                                                    let size_label: SharedString = if directory {
-                                                        "—".into()
-                                                    } else {
-                                                        entry
-                                                            .size
-                                                            .map_or_else(
-                                                                || "—".into(),
-                                                                crate::monitor::bytes,
-                                                            )
-                                                            .into()
-                                                    };
-                                                    // The move button stays selected while this row is
-                                                    // the session's pending move source.
-                                                    let marked_move = pane.files.clipboard.as_ref().is_some_and(|clipboard| {
-                                                        clipboard.mode == ClipboardMode::Move
-                                                            && clipboard.sources.iter().any(|source| source.path == entry.path)
-                                                    });
-                                                    let can_preview = !directory
-                                                        && entry.size.map_or(true, |n| n <= crate::files::EDIT_LIMIT);
-                                                    let actions = div().flex().gap(px(theme::SPACE_SMALL)).children([
-                                                        ("preview", "icons/eye.svg", FileAction::Preview, !can_preview),
-                                                        ("rename", "icons/pencil.svg", FileAction::Rename, false),
-                                                        ("copy", "icons/copy.svg", FileAction::Copy, false),
-                                                        ("move", "icons/scissors.svg", FileAction::Move, false),
-                                                        ("download", "icons/download.svg", FileAction::Download, false),
-                                                        ("delete", "icons/trash-2.svg", FileAction::Delete, false),
-                                                    ].into_iter().map(|(key, icon, action, row_disabled)| {
-                                                        let target = entry.path.clone();
-                                                        let blocked = pane.files.loading || !pane.files.loaded || pane.state != ConnectionState::Connected || row_disabled;
-                                                        div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(
-                                                        self.button(SharedString::from(format!("file-{key}-{}", entry.path)), "")
-                                                            .when(key == "copy", |button| button.icon(IconName::Copy))
-                                                            .when(key != "copy", |button| button.svg_icon(icon)).ghost().w(px(action_size)).h(px(action_size))
-                                                            .when(key == "download", |button| button.primary())
-                                                            .when(key == "delete", |button| button.danger())
-                                                            .when(key == "move", |button| button.selected(marked_move))
-                                                            .tooltip(format!("{} · {}", self.t(key), entry.name))
-                                                            .disabled(blocked)
-                                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                                cx.stop_propagation();
-                                                                this.file_direct_action(owner, listing_request, target.clone(), action, window, cx);
-                                                            })))
-                                                    })).into_any_element();
-                                                    let click_path = path.clone();
-                                                    let rc_path = path.clone();
-                                                    column_row(
-                                            "file-body",
-                                            div()
-                                                .w(px(name_w.unwrap_or(name_header)))
-                                                .flex_shrink_0()
-                                                .min_w(px(name_header))
-                                                .flex()
-                                                .items_center()
-                                                // Same explicit width as the header's name
-                                                // cell: both come from one name_w value.
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .id(SharedString::from(format!("file-name-{}", entry.path)))
-                                                        .tooltip({ let path = entry.path.clone(); move |window, cx| gpui_component::tooltip::Tooltip::new(path.clone()).build(window, cx) })
-                                                        .min_w_0()
-                                                        .overflow_hidden()
-                                                        .child(format!(
-                                                            "{}{}",
-                                                            entry.name,
-                                                            if entry.symlink { " ↗" } else { "" }
-                                                        )),
-                                                )
-                                                .into_any_element(),
-                                            div().child(size_label).into_any_element(),
-                                            div()
-                                                .child(crate::files::format_modified(entry.modified))
-                                                .into_any_element(),
-                                            false,
-                                            actions,
+                                                this.clear_file_selection(
+                                                    owner,
+                                                    listing_request,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
                                         )
-                                        .id(SharedString::from(path.clone()))
-                                        .py(px(4.))
-                                        // Zebra striping replaces row hairlines;
-                                        // selected rows keep the selection color.
-                                        .bg(if selected {
-                                            p.selected
-                                        } else if visible_index % 2 == 1 {
-                                            p.background
-                                        } else {
-                                            p.surface
-                                        })
-                                        .when(!selected, |row| row.hover(|d| d.bg(p.background)))
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(
-                                                move |this, event: &MouseDownEvent, window, cx| {
-                                                    window.prevent_default();
-                                                    cx.stop_propagation();
-                                                    this.file_row_action(
-                                                        owner,
-                                                        listing_request,
-                                                        &path,
-                                                        event.modifiers.shift,
-                                                        event.modifiers.control
-                                                            || event.modifiers.platform,
-                                                        false,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                },
-                                            ),
-                                        )
-                                        .on_click(
-                                            cx.listener(
-                                                move |this, event: &ClickEvent, window, cx| {
-                                                    if this.tab_strip.suppress_click.is_some()
-                                                        && matches!(event, ClickEvent::Mouse(_))
-                                                    {
-                                                        return;
-                                                    }
-                                                    // Selection already happened in mouse_down with
-                                                    // modifier support; clicks only open (double-click
-                                                    // by mouse, single activation by keyboard).
-                                                    let modifiers = event.modifiers();
-                                                    let open = (event.click_count() >= 2 && !modifiers.shift && !modifiers.control && !modifiers.platform)
-                                                        || matches!(event, ClickEvent::Keyboard(_));
-                                                    if open {
-                                                        this.file_row_action(
-                                                            owner,
-                                                            listing_request,
-                                                            &click_path,
-                                                            false,
-                                                            false,
-                                                            true,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    }
-                                                },
-                                            ),
-                                        )
-                                        .on_mouse_down(
-                                            MouseButton::Right,
-                                            cx.listener(
-                                                move |this, _: &MouseDownEvent, window, cx| {
-                                                    // Merge like native file managers: a
-                                                    // right-click outside the selection makes
-                                                    // the row the sole selection; inside it,
-                                                    // the whole selection stays for the menu.
-                                                    if let Some(pane) = this.pane_mut(owner) {
-                                                        let visible =
-                                                            pane.files.visible_paths();
-                                                        if !pane.files.selected.contains(&rc_path)
-                                                        {
-                                                            pane.files.selected.click(
-                                                                &visible,
-                                                                &rc_path,
-                                                                false,
-                                                                false,
-                                                            );
-                                                        }
-                                                        pane.files.focus.focus(window);
-                                                    }
-                                                    cx.notify();
-                                                },
-                                            ),
-                                        )
-                                                })
-                                        ),
+                                        .children(empty)
+                                        .children(rows),
                                 )
                                 // Same persistent position indicator as the
                                 // connection library list: always visible, drag or
@@ -1759,144 +2203,25 @@ impl Workbench {
                                 // state read through the workbench entity.
                                 .context_menu({
                                     let entity = cx.entity();
-                                    move |menu: gpui_component::menu::PopupMenu,
-                                          _: &mut Window,
-                                          menu_cx: &mut Context<
-                                        gpui_component::menu::PopupMenu,
-                                    >| {
-                                        let this = entity.read(menu_cx);
-                                        let (busy, count, clipboard, editable, previewable) =
-                                            this.pane(owner).map_or((true, 0, None, false, false), |pane| {
-                                                let target = pane.files.edit_target();
-                                                let previewable = target.as_ref().is_some_and(|path| {
-                                                    pane.files.entries.iter().any(|entry| {
-                                                        entry.path == *path
-                                                            && !entry.directory
-                                                            && entry.size.map_or(true, |n| {
-                                                                n <= crate::files::EDIT_LIMIT
-                                                            })
-                                                    })
-                                                });
-                                                (
-                                                    pane.files.loading
-                                                        || pane.state
-                                                            != ConnectionState::Connected,
-                                                    pane.files.selected_paths().len(),
-                                                    pane.files
-                                                        .clipboard
-                                                        .as_ref()
-                                                        .filter(|clipboard| clipboard.owner == owner)
-                                                        .map(|clipboard| clipboard.mode),
-                                                    target.is_some(),
-                                                    previewable,
-                                                )
-                                            });
-                                        let can_paste = clipboard.is_some();
-                                        // A pending move pastes as "Move here", never as a copy.
-                                        let paste_label = if clipboard == Some(ClipboardMode::Move) {
-                                            this.t("move_here")
-                                        } else {
-                                            this.t("paste")
-                                        };
-                                        let cancel_label = if clipboard == Some(ClipboardMode::Move) {
-                                            this.t("cancel_move")
-                                        } else {
-                                            this.t("cancel_copy")
-                                        };
-                                        let no_targets = count == 0;
-                                        let multi = count != 1;
-                                        menu
-                                            .menu_with_disabled(
-                                                this.t("preview").to_string(),
-                                                Box::new(FileMenuPreview { owner }),
-                                                !previewable || busy,
-                                            )
-                                            .menu_with_disabled(
-                                                this.t("edit").to_string(),
-                                                Box::new(FileMenuEdit { owner }),
-                                                !editable || busy,
-                                            )
-                                            .menu_with_disabled(
-                                                this.t("download").to_string(),
-                                                Box::new(FileMenuDownload { owner }),
-                                                no_targets || busy,
-                                            )
-                                            .menu_with_disabled(
-                                                this.t("copy").to_string(),
-                                                Box::new(FileMenuCopy { owner }),
-                                                no_targets || busy,
-                                            )
-                                            .menu_with_disabled(
-                                                this.t("move").to_string(),
-                                                Box::new(FileMenuMove { owner }),
-                                                no_targets || busy,
-                                            )
-                                            .menu_with_disabled(
-                                                paste_label.to_string(),
-                                                Box::new(FileMenuPaste { owner }),
-                                                !can_paste || busy,
-                                            )
-                                            .when(can_paste, |menu| {
-                                                menu.menu(
-                                                    cancel_label.to_string(),
-                                                    Box::new(FileMenuCancelClipboard { owner }),
-                                                )
-                                            })
-                                            // Destructive actions follow the safe file
-                                            // operations; refresh remains in the toolbar.
-                                            .menu_with_disabled(
-                                                this.t("mkdir").to_string(),
-                                                Box::new(FileMenuMkdir { owner }),
-                                                busy,
-                                            )
-                                            .separator()
-                                            .menu_with_disabled(
-                                                this.t("rename").to_string(),
-                                                Box::new(FileMenuRename { owner }),
-                                                multi || no_targets || busy,
-                                            )
-                                            .menu_element_with_disabled(
-                                                Box::new(FileMenuDelete { owner }),
-                                                no_targets || busy,
-                                                {
-                                                    let label = this.t("delete").to_string();
-                                                    let color = theme::Palette::new(this.prefs.effective_theme());
-                                                    move |_, _| {
-                                                        div()
-                                                            .text_color(if no_targets || busy {
-                                                                color.muted
-                                                            } else {
-                                                                color.buttons.danger.ink
-                                                            })
-                                                            .child(label.clone())
-                                                    }
-                                                },
-                                            )
+                                    move |menu, _, menu_cx| {
+                                        entity.read(menu_cx).file_context_menu(
+                                            menu,
+                                            owner,
+                                            listing_request,
+                                        )
                                     }
                                 }),
-                            ),
-                    )
-            // The horizontal indicator overlays the stage's bottom edge on
-            // the non-scrolling shell — same arrangement as the tree pane.
-            .child(self.overlay_scrollbar_x(
-                "files-columns-scrollbar-x",
-                pane.files.scroll_x.clone(),
-                Resize::FileScrollX(owner),
-                cx,
-            )),
+                        ),
+                )
+                // The horizontal indicator overlays the stage's bottom edge on
+                // the non-scrolling shell — same arrangement as the tree pane.
+                .child(self.overlay_scrollbar_x(
+                    "files-columns-scrollbar-x",
+                    pane.files.scroll_x.clone(),
+                    Resize::FileScrollX(owner),
+                    cx,
+                )),
         );
-        if pane.files.loaded
-            && pane.files.entries.is_empty()
-            && !pane.files.loading
-            && pane.files.error.is_none()
-        {
-            content = content.child(
-                div()
-                    .p_3()
-                    .text_color(p.muted)
-                    .child(self.t("empty_directory")),
-            );
-        }
         content.into_any_element()
     }
     /// Capture the current selection as this session's copy or move buffer.
@@ -2071,6 +2396,8 @@ impl Workbench {
     ) -> Stateful<Div> {
         let p = theme::Palette::new(self.prefs.effective_theme());
         let pane = self.pane(owner);
+        let connected = pane.is_some_and(|pane| pane.state == ConnectionState::Connected);
+        let request = pane.and_then(|pane| pane.files.request);
         let expanded = pane.is_some_and(|pane| pane.files.tree_expanded.contains(path));
         let has_children = pane.is_some_and(|pane| pane.files.tree_children.contains_key(path));
         let tree_loading = pane.is_some_and(|pane| {
@@ -2095,60 +2422,58 @@ impl Workbench {
             name.to_string().into()
         };
         let row_height = self.prefs.ui_size + 6.;
-        let indent = depth as f32 * 14. + 4.;
+        let indent = depth as f32 * 14. + theme::SPACE_SMALL;
         let row_path = path.to_string();
         let toggle_path = row_path.clone();
         let toggle_entity = entity.clone();
         let click_path = row_path.clone();
         let click_entity = entity;
-        let mut row = div()
-            .id(SharedString::from(format!("tree:{}", path)))
-            .flex()
-            .flex_shrink_0()
-            .w(px(content_width))
-            .h(px(row_height))
-            .items_center()
-            .gap(px(theme::SPACE_SMALL))
-            .pl(px(indent))
-            .pr(px(theme::SPACE_PANEL))
-            .rounded(px(3.))
-            .bg(if is_current {
-                p.selected
-            } else {
-                gpui::transparent_black()
-            })
-            .when(!is_current, |row| row.hover(|style| style.bg(p.background)))
-            .when(depth > 0, |row| {
-                row.border_l_1().border_color(p.border.opacity(0.5))
-            })
-            .cursor_pointer()
-            .on_click(move |_, _, cx| {
-                click_entity.update(cx, |this, cx| {
-                    if let Some(pane) = this.pane_mut(owner) {
-                        pane.files.tree_loading_path = Some(click_path.clone());
-                    }
-                    this.navigate(owner, Some(click_path.clone()), cx);
-                    let already_expanded = this
-                        .pane(owner)
-                        .is_some_and(|pane| pane.files.tree_expanded.contains(&click_path));
-                    if !already_expanded {
-                        this.tree_toggle(owner, &click_path, cx);
-                    }
-                });
+        let mut row = controls::Button::selectable_row(
+            SharedString::from(format!("tree:{path}")),
+            p,
+            is_current,
+        )
+        .flex()
+        .flex_shrink_0()
+        .w(px(content_width))
+        .h(px(row_height))
+        .items_center()
+        .gap(px(theme::SPACE_SMALL))
+        .pl(px(indent))
+        .pr(px(theme::SPACE_SMALL))
+        .when(!connected, |row| row.cursor_not_allowed())
+        .on_click(move |_, _, cx| {
+            click_entity.update(cx, |this, cx| {
+                let Some(pane) = this.file_panel(owner, request) else {
+                    return;
+                };
+                let already_expanded = pane.files.tree_expanded.contains(&click_path);
+                if let Some(pane) = this.active_pane_mut() {
+                    pane.files.tree_loading_path = Some(click_path.clone());
+                }
+                this.navigate(owner, Some(click_path.clone()), cx);
+                if !already_expanded {
+                    this.tree_toggle(owner, &click_path, cx);
+                }
             });
+        });
         row = row.child(
-            div()
-                .id(SharedString::from(format!("tree-chev:{}", path)))
+            controls::Button::row(SharedString::from(format!("tree-chev:{path}")), p)
                 .flex()
                 .items_center()
                 .justify_center()
                 .size(px(self.prefs.ui_size + 2.))
                 .flex_shrink_0()
-                .cursor_pointer()
-                .when(!tree_loading, |chevron| {
+                .rounded(px(theme::SPACE_SMALL))
+                .when(!connected || tree_loading, |chevron| {
+                    chevron.cursor_not_allowed()
+                })
+                .when(connected && !tree_loading, |chevron| {
                     chevron.on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         toggle_entity.update(cx, |this, cx| {
-                            this.tree_toggle(owner, &toggle_path, cx);
+                            if this.file_panel(owner, request).is_some() {
+                                this.tree_toggle(owner, &toggle_path, cx);
+                            }
                         });
                         cx.stop_propagation();
                     })
@@ -2190,18 +2515,12 @@ impl Workbench {
                 })
                 .flex_none()
                 .size(px(self.prefs.ui_size))
-                .text_color(if expanded {
-                    p.accent
-                } else if is_current {
-                    p.text
-                } else {
-                    p.muted
-                })
+                .text_color(if is_current { p.accent } else { p.muted })
                 .into_any_element()
         })
         .child(
             div()
-                .text_color(if is_current { p.text } else { p.muted })
+                .text_color(if is_current { p.accent } else { p.text })
                 .whitespace_nowrap()
                 .child(display),
         )
@@ -2444,5 +2763,59 @@ impl Workbench {
                     })
             }))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod file_panel_tests {
+    use super::super::i18n;
+    use super::{FILE_ROW_ACTIONS, can_preview, file_action_width, file_toolbar_width};
+    use crate::{
+        files::{EDIT_LIMIT, FileEntry},
+        model::Language,
+    };
+
+    #[test]
+    fn direct_actions_keep_the_header_width_and_order() {
+        assert_eq!(
+            FILE_ROW_ACTIONS.map(|(key, _, _)| key),
+            ["preview", "rename", "copy", "move", "download", "delete"]
+        );
+        assert_eq!(file_action_width(14.), 140.);
+        assert_eq!(file_action_width(18.), 164.);
+    }
+
+    #[test]
+    fn toolbar_budgets_a_full_count_before_the_first_selection() {
+        // Half of the 960px minimum window remains beside a maximized overview.
+        for language in [Language::Zh, Language::En] {
+            let count = format!("999 {}", i18n::text(language, "selected"));
+            let paste = format!("{} (999)", i18n::text(language, "move_here"));
+            for ui in [12., 14., 18.] {
+                assert!(file_toolbar_width(ui, &count, None) <= 480.);
+                let with_paste = file_toolbar_width(ui, &count, Some(&paste));
+                assert!(with_paste > 480. && with_paste < 960.);
+            }
+        }
+    }
+
+    #[test]
+    fn preview_button_and_context_menu_share_the_size_boundary() {
+        let mut entry = FileEntry {
+            name: "sample".into(),
+            path: "/sample".into(),
+            directory: true,
+            symlink: false,
+            size: None,
+            modified: None,
+            permissions: None,
+        };
+        assert!(!can_preview(&entry));
+        entry.directory = false;
+        assert!(can_preview(&entry));
+        entry.size = Some(EDIT_LIMIT);
+        assert!(can_preview(&entry));
+        entry.size = Some(EDIT_LIMIT + 1);
+        assert!(!can_preview(&entry));
     }
 }

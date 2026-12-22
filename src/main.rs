@@ -1,4 +1,4 @@
-//! Native desktop entry point.
+//! Native GPUI desktop entry point for macOS and Windows.
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use gpui::prelude::*;
@@ -42,6 +42,10 @@ impl AssetSource for Assets {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {
+        println!("MantaSH {}", mantash::APP_VERSION);
+        return;
+    }
     let (backend, receiver, snapshot, warning) =
         mantash::services::Backend::initialize().expect("initialize MantaSH data");
     // Documentation QA can render a separate isolated window without activating the user's app.
@@ -77,12 +81,41 @@ fn main() {
                     }
                 }
             }
+            let minimum = size(
+                px(mantash::window_layout::MIN_WIDTH),
+                px(mantash::window_layout::MIN_HEIGHT),
+            );
+            #[cfg(target_os = "windows")]
+            let (bounds, minimum) = if let Some(display) = cx
+                .displays()
+                .into_iter()
+                .find(|d| d.bounds().contains(&bounds.center()))
+                .or_else(|| cx.primary_display())
+            {
+                let rect = |b: Bounds<gpui::Pixels>| mantash::window_layout::Rect {
+                    x: b.origin.x.into(),
+                    y: b.origin.y.into(),
+                    width: b.size.width.into(),
+                    height: b.size.height.into(),
+                };
+                let (frame, (min_w, min_h)) =
+                    mantash::window_layout::windows_startup(rect(bounds), rect(display.bounds()));
+                (
+                    Bounds::new(
+                        gpui::point(px(frame.x), px(frame.y)),
+                        size(px(frame.width), px(frame.height)),
+                    ),
+                    size(px(min_w), px(min_h)),
+                )
+            } else {
+                (bounds, minimum)
+            };
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     focus: !background_qa,
                     show: !hidden_qa,
-                    window_min_size: Some(size(px(960.), px(640.))),
+                    window_min_size: Some(minimum),
                     titlebar: Some(gpui_component::TitleBar::title_bar_options()),
                     app_id: Some(
                         if background_qa {
@@ -96,7 +129,7 @@ fn main() {
                 },
                 |window, cx| {
                     window.set_window_title("MantaSH");
-                    window.resize(desired_size);
+                    window.resize(bounds.size);
                     #[cfg(debug_assertions)]
                     if std::env::var_os("MANTASH_QA_CONTROL").is_some() {
                         window.set_window_title("MantaSH · Native QA");

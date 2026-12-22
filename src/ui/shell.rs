@@ -3,18 +3,14 @@ use super::*;
 use dialogs::CloseTarget;
 use gpui_component::{IconName, InteractiveElementExt, Sizable, TitleBar, input::Input};
 use std::rc::Rc;
-use tools::{
-    FileMenuCancelClipboard, FileMenuCopy, FileMenuDelete, FileMenuDownload, FileMenuEdit,
-    FileMenuMkdir, FileMenuMove, FileMenuPaste, FileMenuPreview, FileMenuRename,
-};
 
 /// Render snapshot for one connection library row; `uniform_list` builds any
 /// visible range from these owned values without borrowing the workbench.
 /// Selection flags are read live at paint time, so they are not cached here.
 struct ConnectionRow {
     id: Id,
-    name: String,
-    endpoint: String,
+    name: SharedString,
+    endpoint: SharedString,
 }
 
 /// Filtered rows cached between renders, keyed by the query and a fingerprint
@@ -24,6 +20,9 @@ pub(super) struct ConnectionRowsCache {
     rows: Rc<Vec<ConnectionRow>>,
     query: String,
     fingerprint: u64,
+    // A query change resets the scroll offset. Reveal a retained UUID once,
+    // not on later scroll frames or during manual sorting.
+    reveal_cursor: bool,
 }
 
 impl Default for ConnectionRowsCache {
@@ -32,6 +31,7 @@ impl Default for ConnectionRowsCache {
             rows: Rc::new(Vec::new()),
             query: String::new(),
             fingerprint: 0,
+            reveal_cursor: false,
         }
     }
 }
@@ -61,11 +61,83 @@ fn connection_rows_snapshot(profiles: &[Profile], query: &str) -> Rc<Vec<Connect
             .filter(|profile| crate::connections::matches_query(profile, query))
             .map(|profile| ConnectionRow {
                 id: profile.id,
-                name: profile.name.clone(),
-                endpoint: profile.endpoint(),
+                name: profile.name.clone().into(),
+                endpoint: profile.endpoint().into(),
             })
             .collect(),
     )
+}
+
+/// The Enter cursor falls back to the first match, but is never a batch selection.
+fn connection_cursor(rows: &[ConnectionRow], selected: Option<Id>) -> Option<usize> {
+    selected
+        .and_then(|id| rows.iter().position(|row| row.id == id))
+        .or_else(|| (!rows.is_empty()).then_some(0))
+}
+
+/// Recheck the live filter at confirmation time, including after edits or imports
+/// that changed a saved target without changing the search input.
+fn connection_delete_targets(
+    profiles: &[Profile],
+    query: &str,
+    selected: &HashSet<Id>,
+) -> Vec<Profile> {
+    profiles
+        .iter()
+        .filter(|profile| {
+            selected.contains(&profile.id) && crate::connections::matches_query(profile, query)
+        })
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod connection_library_tests {
+    use super::{
+        HashSet, Id, Profile, connection_cursor, connection_delete_targets,
+        connection_rows_snapshot,
+    };
+
+    fn profile(name: &str) -> Profile {
+        Profile {
+            id: Id::new_v4(),
+            name: name.into(),
+            host: "fixture.invalid".into(),
+            port: 22,
+            username: "tester".into(),
+        }
+    }
+
+    #[test]
+    fn enter_tracks_a_visible_uuid_or_the_first_match_only() {
+        let mut profiles = [profile("east"), profile("west")];
+        let cursor = Some(profiles[1].id);
+        let rows = connection_rows_snapshot(&profiles, "");
+        assert_eq!(connection_cursor(&rows, None), Some(0));
+        assert_eq!(connection_cursor(&rows, cursor), Some(1));
+        profiles.swap(0, 1);
+        let rows = connection_rows_snapshot(&profiles, "");
+        assert_eq!(connection_cursor(&rows, cursor), Some(0));
+
+        let east = connection_rows_snapshot(&profiles, "east");
+        assert_eq!(connection_cursor(&east, cursor), Some(0));
+        assert_eq!(east[0].id, profiles[1].id);
+        assert!(connection_delete_targets(&profiles, "east", &HashSet::new()).is_empty());
+        let empty = connection_rows_snapshot(&profiles, "absent");
+        assert_eq!(connection_cursor(&empty, cursor), None);
+    }
+
+    #[test]
+    fn delete_rechecks_filter_and_explicit_uuids_even_for_identical_rows() {
+        let mut profiles = [profile("east"), profile("east"), profile("west")];
+        let selected = HashSet::from([profiles[1].id, profiles[2].id, Id::new_v4()]);
+        assert_eq!(
+            connection_delete_targets(&profiles, "east", &selected),
+            vec![profiles[1].clone()]
+        );
+        profiles[1].name = "north".into();
+        assert!(connection_delete_targets(&profiles, "east", &selected).is_empty());
+    }
 }
 
 /// Build one library row from a snapshot row; selection flags come from the
@@ -75,6 +147,7 @@ fn connection_rows_snapshot(profiles: &[Profile], query: &str) -> Rc<Vec<Connect
 fn connection_library_row(
     row: &ConnectionRow,
     ix: usize,
+    cursor: bool,
     drag_slot: Option<usize>,
     dragging: bool,
     visible_len: usize,
@@ -87,15 +160,15 @@ fn connection_library_row(
     // the last row for a tail drop); the dragged row dims slightly.
     let line_above = drag_slot == Some(ix);
     let line_below = drag_slot == Some(visible_len) && ix + 1 == visible_len;
-    let selected =
-        workbench.connection_multi.contains(&id) || workbench.connection_selected == Some(id);
+    let selected = workbench.connection_multi.contains(&id);
+    let name = row.name.clone();
+    let endpoint = row.endpoint.clone();
     let down_workbench = click_workbench.clone();
     // Each row action re-resolves live state through its own entity handle.
     let edit_workbench = click_workbench.clone();
     let clone_workbench = click_workbench.clone();
     let connect_workbench = click_workbench.clone();
-    div()
-        .id(("connection-row", id.as_u128() as u64))
+    controls::Button::selectable_row(("connection-row", id.as_u128() as u64), p, selected)
         .flex()
         .flex_shrink_0()
         .relative()
@@ -105,19 +178,24 @@ fn connection_library_row(
         // background falls short of the dialog edge.
         .w_full()
         .items_center()
-        .gap(px(4.))
-        .pl(px(8.))
-        // Keep the right-edge action buttons clear of the 10px scroll strip,
-        // which overlays the last 11px of every row and would swallow clicks.
-        .pr(px(12.))
-        .py(px(4.))
+        .gap(px(theme::SPACE_CONTROL))
+        .px(px(theme::SPACE_CONTROL))
+        .py(px(theme::SPACE_SMALL))
         .rounded(px(4.))
-        .bg(if selected { p.selected } else { p.surface })
-        .hover(move |style| style.bg(if selected { p.selected } else { p.tab_hover }))
-        .cursor_pointer()
-        // QA-only: record this row's painted bounds so drivers can assert the
-        // row spans the full list width (uniform_list items are fit-content
-        // roots without the explicit `.w_full()` above).
+        // Only explicitly selected rows get a filled background. The rail
+        // and filled connect button show what Enter will open, even by default.
+        .when(cursor, |row| {
+            row.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(theme::SPACE_SMALL))
+                    .bottom(px(theme::SPACE_SMALL))
+                    .w(px(2.))
+                    .rounded(px(1.))
+                    .bg(p.accent),
+            )
+        })
         .when(line_above, |row| {
             row.child(
                 div()
@@ -143,6 +221,7 @@ fn connection_library_row(
             )
         })
         .when(cfg!(debug_assertions) && workbench.qa.is_some(), |row| {
+            // Measure the full virtual row, not just the width of its content.
             let record = click_workbench.clone();
             let row_id = id.as_u128();
             row.child(
@@ -169,78 +248,92 @@ fn connection_library_row(
                     this.connection_suppress_click = None;
                     return;
                 }
-                this.connection_selected = this.connection_multi.contains(&id).then_some(id);
-                if event.click_count() == 2 {
-                    if let Some(profile) = this
-                        .profiles
-                        .iter()
-                        .find(|profile| profile.id == id)
-                        .cloned()
-                    {
-                        this.open_saved(profile, true, window, cx);
+                if event.click_count() == 2
+                    && let Some(profile) = this.library_action_target(id, cx)
+                {
+                    this.open_saved(profile, true, window, cx);
+                }
+            });
+        })
+        .on_mouse_down(
+            MouseButton::Left,
+            move |event: &MouseDownEvent, window, cx| {
+                down_workbench.update(cx, |this, cx| {
+                    if !matches!(this.modal, Some(Modal::Connections)) {
+                        return;
                     }
-                }
-                cx.notify();
-            });
-        })
-        .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, cx| {
-            down_workbench.update(cx, |this, cx| {
-                if !matches!(this.modal, Some(Modal::Connections)) {
-                    return;
-                }
-                if this.connection_suppress_click == Some(id) {
-                    this.connection_suppress_click = None;
-                }
-                // Plain click selects one row, Cmd/Ctrl toggles membership,
-                // Shift extends a range over the visible order.
-                let visible: Vec<Id> = this
-                    .visible_connections(cx)
-                    .iter()
-                    .map(|profile| profile.id)
-                    .collect();
-                update_visible_selection(
-                    &visible,
-                    &mut this.connection_multi,
-                    &mut this.connection_anchor,
-                    id,
-                    event.modifiers.shift,
-                    event.modifiers.control || event.modifiers.platform,
-                );
-                if !event.modifiers.shift {
-                    this.connection_anchor = Some(id);
-                }
-                this.connection_selected = this.connection_multi.contains(&id).then_some(id);
-                // A plain (non-shift, non-additive) press may become a
-                // manual-sort drag; the 4px threshold keeps clicks clean.
-                if !event.modifiers.shift && !event.modifiers.control && !event.modifiers.platform {
-                    this.begin_connection_drag(id, event);
-                    this.spawn_connection_drag_ticker(cx);
-                }
-                cx.notify();
-            });
-            cx.stop_propagation();
-        })
-        .child(div().flex_1().min_w_0().truncate().child(row.name.clone()))
+                    if this.connection_suppress_click == Some(id) {
+                        this.connection_suppress_click = None;
+                    }
+                    // Plain click selects one row, Cmd/Ctrl toggles membership,
+                    // Shift extends a range over the visible order.
+                    let visible: Vec<Id> = this
+                        .visible_connections(cx)
+                        .iter()
+                        .map(|profile| profile.id)
+                        .collect();
+                    if !visible.contains(&id) {
+                        return;
+                    }
+                    this.connection_search.focus_handle(cx).focus(window);
+                    update_visible_selection(
+                        &visible,
+                        &mut this.connection_multi,
+                        &mut this.connection_anchor,
+                        id,
+                        event.modifiers.shift,
+                        event.modifiers.control || event.modifiers.platform,
+                    );
+                    this.connection_selected = this.connection_multi.contains(&id).then_some(id);
+                    // A plain (non-shift, non-additive) press may become a
+                    // manual-sort drag; the 4px threshold keeps clicks clean.
+                    if !event.modifiers.shift
+                        && !event.modifiers.control
+                        && !event.modifiers.platform
+                    {
+                        this.begin_connection_drag(id, event);
+                        this.spawn_connection_drag_ticker(cx);
+                    }
+                    cx.notify();
+                });
+                cx.stop_propagation();
+            },
+        )
+        // Aligned, flexible columns keep long endpoints from pushing out the
+        // name or the controls. Full values remain available on hover.
         .child(
             div()
-                .flex_shrink_0()
+                .id(("connection-name", id.as_u128() as u64))
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text)
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(name.clone()).build(window, cx)
+                })
+                .child(row.name.clone()),
+        )
+        .child(
+            div()
+                .id(("connection-endpoint", id.as_u128() as u64))
+                .flex_1()
                 .min_w_0()
                 .truncate()
                 .text_color(p.muted)
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(endpoint.clone()).build(window, cx)
+                })
                 .child(row.endpoint.clone()),
         )
-        // Per-row actions mirror the footer buttons but act directly on this
-        // row's connection. They use the 20px chromeless icon tier so the
-        // virtualized rows stay cheap to rebuild while scrolling; the
-        // container stops mouse-down so the row's selection logic never
-        // treats an action click as a selection change or double-click open.
+        // Keep the 20px actions in a fixed column; their mouse-down must not
+        // change the selection or begin a reorder.
         .child(
             div()
                 .flex()
                 .flex_shrink_0()
                 .items_center()
-                .gap(px(4.))
-                .ml(px(4.))
+                .gap(px(theme::SPACE_SMALL))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     workbench
@@ -254,15 +347,7 @@ fn connection_library_row(
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
                             edit_workbench.update(cx, |this, cx| {
-                                if !matches!(this.modal, Some(Modal::Connections)) {
-                                    return;
-                                }
-                                if let Some(profile) = this
-                                    .profiles
-                                    .iter()
-                                    .find(|profile| profile.id == id)
-                                    .cloned()
-                                {
+                                if let Some(profile) = this.library_action_target(id, cx) {
                                     this.profile_form(Some(profile), None, window, cx);
                                 }
                             });
@@ -280,44 +365,35 @@ fn connection_library_row(
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
                             clone_workbench.update(cx, |this, cx| {
-                                if !matches!(this.modal, Some(Modal::Connections)) {
-                                    return;
-                                }
-                                if let Some(profile) = this
-                                    .profiles
-                                    .iter()
-                                    .find(|profile| profile.id == id)
-                                    .cloned()
-                                {
+                                if let Some(profile) = this.library_action_target(id, cx) {
                                     this.clone_connection(&profile, window, cx);
                                 }
                             });
                         }),
                 )
                 .child(
+                    div()
+                        .mx(px(theme::SPACE_SMALL))
+                        .w(px(1.))
+                        .h(px(theme::SPACE_SECTION))
+                        .bg(p.border),
+                )
+                .child(
                     workbench
                         .button(("connection-row-connect", id.as_u128() as u64), "")
                         .svg_icon("icons/link-2.svg")
-                        .ghost()
                         .chromeless()
-                        .success()
+                        .primary()
+                        .when(!cursor, |button| button.ghost())
                         .w(px(20.))
                         .h(px(20.))
                         // Library connects always open a fresh tab; duplicate
                         // sessions of one profile are allowed.
-                        .tooltip(workbench.t("connect"))
+                        .tooltip(workbench.t("connect_new_tab"))
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
                             connect_workbench.update(cx, |this, cx| {
-                                if !matches!(this.modal, Some(Modal::Connections)) {
-                                    return;
-                                }
-                                if let Some(profile) = this
-                                    .profiles
-                                    .iter()
-                                    .find(|profile| profile.id == id)
-                                    .cloned()
-                                {
+                                if let Some(profile) = this.library_action_target(id, cx) {
                                     this.open_saved(profile, true, window, cx);
                                 }
                             });
@@ -353,6 +429,16 @@ impl Workbench {
     /// surface.
     pub(super) fn input_box(&self, input: &Entity<InputState>) -> Input {
         Input::new(input).small().h(px(self.input_height()))
+    }
+    /// Toolbars keep their full square hit area even when an action has no text.
+    /// Require the localized hint at construction so both built-in and SVG icons have one.
+    pub(super) fn toolbar_icon(
+        &self,
+        id: impl Into<ElementId>,
+        side: f32,
+        hint: impl Into<SharedString>,
+    ) -> controls::Button {
+        self.button(id, "").size(px(side)).p_0().tooltip(hint)
     }
     /// Keep header actions outside the scroll clip; QA observes their actual native hit areas.
     pub(super) fn header_control(
@@ -403,18 +489,7 @@ impl Workbench {
         control.into_any_element()
     }
     pub(super) fn pane_label(&self, pane: &Pane) -> String {
-        match &pane.spec {
-            SessionSpec::Ssh { profile, .. } => {
-                if profile.name.trim().is_empty() {
-                    profile.address()
-                } else {
-                    profile.name.clone()
-                }
-            }
-            SessionSpec::Local { shell, .. } => {
-                crate::titles::local_label(&pane.directory, pane.program.as_deref(), shell)
-            }
-        }
+        crate::titles::session_label(&pane.spec, &pane.directory, pane.program.as_deref())
     }
     fn pane_tooltip(&self, pane: &Pane) -> String {
         let identity = match &pane.spec {
@@ -492,27 +567,7 @@ impl Workbench {
                 let label = self.pane_label(pane);
                 let tooltip = self.pane_tooltip(pane);
                 let ssh = matches!(pane.spec, SessionSpec::Ssh { .. });
-                // One fixed-size dot per SSH tab: green connected, blue connecting,
-                // red disconnected/failed. The slot never changes tab width.
-                let state_color = if tab
-                    .panes
-                    .iter()
-                    .any(|p| matches!(p.state, ConnectionState::Connected))
-                {
-                    palette.meter_green
-                } else if tab.panes.iter().any(|p| {
-                    matches!(
-                        p.state,
-                        ConnectionState::Connecting
-                            | ConnectionState::Authenticating
-                            | ConnectionState::HostVerification
-                            | ConnectionState::CredentialsRequired
-                    )
-                }) {
-                    palette.meter_blue
-                } else {
-                    palette.meter_red
-                };
+                let state_color = session_bar::session_status(&pane.state).1.dot(palette);
                 let dragging = self
                     .tab_strip
                     .drag
@@ -530,9 +585,9 @@ impl Workbench {
                     .flex_shrink_0()
                     .items_center()
                     .h(px(self.controls_height()))
-                    .pr(px(4.))
+                    .pr(px(theme::SPACE_SMALL))
                     .max_w(px(self.prefs.ui_size * 20.))
-                    .rounded(px(4.))
+                    .rounded(px(6.))
                     .bg(if selected {
                         palette.tab_selected
                     } else {
@@ -567,7 +622,7 @@ impl Workbench {
                         tab.child(
                             div()
                                 .flex_none()
-                                .ml(px(5.))
+                                .ml(px(theme::SPACE_CONTROL))
                                 .size(px((self.prefs.ui_size * 0.5).max(6.)))
                                 .rounded_full()
                                 .bg(state_color),
@@ -576,6 +631,7 @@ impl Workbench {
                     .child(
                         self.button(("tab-switch", id.as_u128() as u64), label)
                             .tab_label(selected)
+                            .when(!ssh, |button| button.icon(IconName::SquareTerminal))
                             .h(px(self.controls_height()))
                             .min_w_0()
                             .tooltip(tooltip)
@@ -621,13 +677,11 @@ impl Workbench {
                             div()
                                 .absolute()
                                 .bottom_0()
-                                .left(px(10.))
-                                .right(px(10.))
+                                .left(px(theme::SPACE_CONTROL))
+                                .right(px(theme::SPACE_CONTROL))
                                 .h(px(2.))
                                 .rounded(px(1.))
-                                // SSH tabs mirror their status dot (green/blue/
-                                // red); local tabs keep the accent underline.
-                                .bg(if ssh { state_color } else { palette.accent }),
+                                .bg(palette.accent),
                         )
                     })
             }))
@@ -641,17 +695,40 @@ impl Workbench {
             .filter(|profile| crate::connections::matches_query(profile, &query))
             .collect()
     }
-    /// Keep the highlighted connection stable by UUID, with the first visible result as fallback.
-    pub(super) fn selected_connection(&self, cx: &App) -> Option<&Profile> {
-        let visible = self.visible_connections(cx);
-        visible
-            .iter()
-            .find(|profile| Some(profile.id) == self.connection_selected)
-            .copied()
-            .or_else(|| visible.first().copied())
+    /// Reuse the filtered snapshot on scroll frames and for keyboard navigation.
+    fn filtered_connection_rows(&self, query: &str) -> Rc<Vec<ConnectionRow>> {
+        let fingerprint = connection_fingerprint(&self.profiles);
+        let mut cache = self.connection_rows_cache.borrow_mut();
+        let query_changed = cache.query != query;
+        if query_changed || cache.fingerprint != fingerprint {
+            cache.rows = connection_rows_snapshot(&self.profiles, query);
+            cache.query = query.to_string();
+            cache.fingerprint = fingerprint;
+            cache.reveal_cursor |= query_changed;
+        }
+        cache.rows.clone()
     }
-    /// Open the current visible selection through the normal host-verification and credential flow.
-    /// Open the highlighted row; library opens always start a fresh tab.
+    /// A click may arrive after a search change, import or dialog transition.
+    fn library_action_target(&self, id: Id, cx: &App) -> Option<Profile> {
+        if !matches!(self.modal, Some(Modal::Connections)) {
+            return None;
+        }
+        let query = self.connection_search.read(cx).value();
+        self.profiles
+            .iter()
+            .find(|profile| profile.id == id && crate::connections::matches_query(profile, &query))
+            .cloned()
+    }
+    /// Resolve Enter from the same visible cursor as the row marker, never the batch set.
+    pub(super) fn selected_connection(&self, cx: &App) -> Option<&Profile> {
+        let query = self.connection_search.read(cx).value();
+        let rows = self.filtered_connection_rows(&query);
+        let id = rows[connection_cursor(&rows, self.connection_selected)?].id;
+        self.profiles
+            .iter()
+            .find(|profile| profile.id == id && crate::connections::matches_query(profile, &query))
+    }
+    /// Open a fresh tab through the normal host-verification and credential flow.
     pub(super) fn open_selected_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.modal, Some(Modal::Connections)) {
             return;
@@ -662,48 +739,96 @@ impl Workbench {
     }
     /// Move within visible results and reveal the new row without moving the search field.
     fn step_connection(&mut self, backwards: bool, cx: &mut Context<Self>) {
-        let visible = self.visible_connections(cx);
-        if visible.is_empty() {
+        let rows = self.filtered_connection_rows(&self.connection_search.read(cx).value());
+        let Some(current) = connection_cursor(&rows, self.connection_selected) else {
             return;
-        }
-        let current = visible
-            .iter()
-            .position(|profile| Some(profile.id) == self.connection_selected)
-            .unwrap_or(0);
+        };
         let next = if backwards {
             current.saturating_sub(1)
         } else {
-            (current + 1).min(visible.len() - 1)
+            (current + 1).min(rows.len() - 1)
         };
-        let next_id = visible[next].id;
+        let next_id = rows[next].id;
         self.connection_selected = Some(next_id);
         self.connection_anchor = Some(next_id);
-        self.connection_scroll
-            .scroll_to_item(next, ScrollStrategy::Top);
+        self.connection_scroll.scroll_to_item(
+            next,
+            if backwards {
+                ScrollStrategy::Top
+            } else {
+                ScrollStrategy::Bottom
+            },
+        );
         cx.notify();
     }
-    /// Keep saved targets in a full-width list and act on the current selection below it.
+    fn clear_connection_search(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.modal, Some(Modal::Connections)) {
+            self.connection_search.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+                input.focus(window, cx);
+            });
+        }
+    }
+    /// Keep the search toolbar and result count outside the virtual list viewport.
     pub(super) fn render_connection_library(
         &self,
         _window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = theme::Palette::new(self.prefs.effective_theme());
-        // Scrolling re-renders every frame; rebuild the filtered snapshot only
-        // when the query or the saved profiles actually changed.
-        let rows = {
-            let query = self.connection_search.read(cx).value();
-            let fingerprint = connection_fingerprint(&self.profiles);
-            let mut cache = self.connection_rows_cache.borrow_mut();
-            if cache.query != query.as_ref() || cache.fingerprint != fingerprint {
-                cache.rows = connection_rows_snapshot(&self.profiles, &query);
-                cache.query = query.to_string();
-                cache.fingerprint = fingerprint;
-            }
-            cache.rows.clone()
+        let query = self.connection_search.read(cx).value();
+        let rows = self.filtered_connection_rows(&query);
+        let cursor = connection_cursor(&rows, self.connection_selected);
+        if std::mem::take(&mut self.connection_rows_cache.borrow_mut().reveal_cursor)
+            && let Some(index) = cursor.filter(|index| *index > 0)
+        {
+            self.connection_scroll
+                .scroll_to_item(index, ScrollStrategy::Center);
+        }
+        let has_results = !rows.is_empty();
+        let total = self.profiles.len();
+        let count = if query.trim().is_empty() {
+            format!("{} {total}", self.t("saved_connection"))
+        } else {
+            format!("{} {} / {total}", self.t("connection_matches"), rows.len())
         };
+        let icon_side = self.input_height();
+        let search = self
+            .input_box(&self.connection_search)
+            .text_size(px(self.prefs.ui_size))
+            .prefix(
+                gpui_component::Icon::new(IconName::Search)
+                    .size(px(self.prefs.ui_size + 2.))
+                    .text_color(p.muted),
+            )
+            .when(!query.is_empty(), |input| {
+                input.suffix(
+                    self.button("library-clear-search", "")
+                        .icon(IconName::Close)
+                        .ghost()
+                        .chromeless()
+                        .w(px(20.))
+                        .h(px(20.))
+                        .tooltip(self.t("clear_search"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.clear_connection_search(window, cx);
+                        })),
+                )
+            });
         let drag_entity = cx.entity();
-        let add_measure = cx.entity();
+        let toolbar = div();
+        #[cfg(debug_assertions)]
+        let toolbar = toolbar.when(self.qa.is_some(), |bar| {
+            let measure = cx.entity();
+            bar.on_children_prepainted(move |bounds, _, cx| {
+                measure.update(cx, |this, _| {
+                    if let Some(qa) = &mut this.qa {
+                        qa.connection_toolbar = bounds;
+                    }
+                });
+            })
+        });
         div()
             .flex()
             .flex_col()
@@ -711,7 +836,7 @@ impl Workbench {
             .h_full()
             .min_w_0()
             .min_h_0()
-            .gap(px(theme::SPACE_PANEL))
+            .gap(px(theme::SPACE_CONTROL))
             .child(
                 // Window-level drag continuation: subtree listeners inside
                 // modals consume moves before the workbench root, so the
@@ -753,7 +878,7 @@ impl Workbench {
             )
             // Search and creation actions share the fixed top toolbar.
             .child(
-                div()
+                toolbar
                     .flex()
                     .items_center()
                     .gap(px(theme::SPACE_CONTROL))
@@ -782,14 +907,15 @@ impl Workbench {
                                     cx.stop_propagation();
                                 },
                             ))
-                            .child(self.input_box(&self.connection_search)),
+                            .child(search),
                     )
                     .child(
-                        self.button("library-sort", "")
-                            .icon(IconName::ArrowDown)
-                            .disabled(self.modal_commit.busy())
-                            .tooltip(self.t("sort_name"))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                        self.toolbar_icon("library-sort", icon_side, self.t("sort_name"))
+                            .svg_icon("icons/sort-name.svg")
+                            .ghost()
+                            .disabled(self.modal_commit.busy() || total < 2)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.connection_search.focus_handle(cx).focus(window);
                                 this.submit_metadata(
                                     crate::services::metadata::Mutation::SortProfiles,
                                     commits::AfterCommit::Stay,
@@ -798,46 +924,40 @@ impl Workbench {
                             })),
                     )
                     .child(
-                        self.button("library-import", self.t("import"))
-                            .svg_icon("icons/download.svg")
+                        self.toolbar_icon("library-import", icon_side, self.t("import_formats"))
+                            .svg_icon("icons/file-import.svg")
                             .ghost()
-                            .primary()
                             .on_click(cx.listener(|this, _, w, cx| this.import_file(w, cx))),
                     )
                     .child(
-                        div()
-                            .relative()
-                            .child(
-                                self.button("library-new", self.t("add"))
-                                    .icon(IconName::Plus)
-                                    .primary()
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        this.profile_form(None, None, w, cx)
-                                    })),
-                            )
-                            .when(cfg!(debug_assertions) && self.qa.is_some(), move |button| {
-                                let measure = add_measure.clone();
-                                button.child(
-                                    canvas(
-                                        move |bounds, _, cx| {
-                                            measure.update(cx, |this, _| {
-                                                if let Some(qa) = &mut this.qa {
-                                                    qa.connection_add_bounds = Some(bounds);
-                                                }
-                                            });
-                                        },
-                                        |_, _, _, _| {},
-                                    )
-                                    .absolute()
-                                    .size_full(),
-                                )
-                            }),
+                        self.toolbar_icon("library-new", icon_side, self.t("new_ssh"))
+                            .icon(IconName::Plus)
+                            .primary()
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.profile_form(None, None, w, cx)),
+                            ),
                     ),
             )
-            // Result list with a persistent scrollbar overlay at its own right edge.
-            // The uniform list paints only visible rows; overflow scrolls here.
-            // The list keeps its 12px side inset, while the scrollbar fills the
-            // wrapper's right edge without an extra one-pixel gap.
+            .when(total > 0, |library| {
+                library.child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(theme::SPACE_CONTROL))
+                        .mx(px(theme::SPACE_PANEL))
+                        .px(px(theme::SPACE_CONTROL))
+                        .py(px(theme::SPACE_SMALL))
+                        .bg(p.subtle)
+                        .child(div().text_color(p.text).child(count))
+                        .when(has_results, |bar| {
+                            bar.child(div().text_color(p.muted).child(self.t("connection_keys")))
+                        }),
+                )
+            })
+            // The right inset belongs to the list, not its wrapper: the thumb
+            // lives in that 12px gutter and never covers the connect action.
             .child(
                 div()
                     .relative()
@@ -846,22 +966,43 @@ impl Workbench {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .mx(px(theme::SPACE_PANEL))
+                    .ml(px(theme::SPACE_PANEL))
                     .mb(px(theme::SPACE_PANEL))
-                    .child(if rows.is_empty() {
+                    .child(if !has_results {
                         div()
                             .flex()
                             .flex_col()
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
-                            .child(div().p(px(theme::SPACE_PANEL)).child(self.t(
-                                if self.profiles.is_empty() {
+                            .mr(px(theme::SPACE_PANEL))
+                            .items_center()
+                            .justify_center()
+                            .gap(px(theme::SPACE_CONTROL))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(self.t(
+                                if total == 0 {
                                     "connection_empty"
                                 } else {
                                     "connection_no_match"
                                 },
                             )))
+                            .when(total == 0, |empty| {
+                                empty.child(
+                                    div()
+                                        .text_color(p.muted)
+                                        .child(self.t("connection_empty_hint")),
+                                )
+                            })
+                            .when(total > 0, |empty| {
+                                empty.child(
+                                    self.button("library-reset-search", self.t("clear_search"))
+                                        .ghost()
+                                        .primary()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.clear_connection_search(window, cx);
+                                        })),
+                                )
+                            })
                             .into_any_element()
                     } else {
                         let entity = cx.entity();
@@ -887,6 +1028,7 @@ impl Workbench {
                                                 connection_library_row(
                                                     &rows[ix],
                                                     ix,
+                                                    cursor == Some(ix),
                                                     drag.map(|drag| drag.slot),
                                                     drag.is_some_and(|drag| {
                                                         drag.row == rows[ix].id
@@ -909,7 +1051,9 @@ impl Workbench {
                             )
                             .into_any_element()
                     })
-                    .child(self.connection_scrollbar(cx)),
+                    .when(has_results, |list| {
+                        list.child(self.connection_scrollbar(cx))
+                    }),
             )
             .into_any_element()
     }
@@ -1181,7 +1325,14 @@ impl Workbench {
     }
     /// Keep library-wide actions in the fixed dialog footer, outside the result scrollbar.
     pub(super) fn connection_library_footer(&self, cx: &mut Context<Self>) -> Div {
-        let multi_count = self.connection_multi.len();
+        let multi_count = if self.connection_multi.is_empty() {
+            0
+        } else {
+            self.filtered_connection_rows(&self.connection_search.read(cx).value())
+                .iter()
+                .filter(|row| self.connection_multi.contains(&row.id))
+                .count()
+        };
         div()
             .flex()
             .flex_wrap()
@@ -1195,14 +1346,20 @@ impl Workbench {
                         format!("{} ({})", self.t("delete"), multi_count),
                     )
                     .svg_icon("icons/trash-2.svg")
+                    .ghost()
                     .danger()
+                    .disabled(self.modal_commit.busy())
                     .on_click(cx.listener(|this, _, w, cx| {
-                        let profiles: Vec<Profile> = this
-                            .profiles
-                            .iter()
-                            .filter(|profile| this.connection_multi.contains(&profile.id))
-                            .cloned()
-                            .collect();
+                        if !matches!(this.modal, Some(Modal::Connections))
+                            || this.modal_commit.busy()
+                        {
+                            return;
+                        }
+                        let profiles = connection_delete_targets(
+                            &this.profiles,
+                            &this.connection_search.read(cx).value(),
+                            &this.connection_multi,
+                        );
                         if profiles.is_empty() {
                             return;
                         }
@@ -1216,169 +1373,23 @@ impl Workbench {
                     self.button("library-clear-selection", self.t("clear_selection"))
                         .icon(IconName::Undo)
                         .ghost()
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                             this.connection_multi.clear();
                             this.connection_anchor = None;
                             this.connection_selected = None;
+                            this.connection_search.focus_handle(cx).focus(window);
                             cx.notify();
                         })),
                 )
             })
-            // Row actions live on each row's own edit/clone/connect buttons; the
-            // footer keeps only library-wide actions.
+            // CSV export includes the entire library, not just filtered or selected rows.
             .child(div().flex_1())
             .child(
-                self.button("library-export", self.t("export"))
+                self.button("library-export", self.t("export_all_connections"))
                     .svg_icon("icons/upload.svg")
                     .ghost()
-                    .primary()
                     .on_click(cx.listener(|this, _, w, cx| this.export_file(w, cx))),
             )
-    }
-    fn render_terminal_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let p = theme::Palette::new(self.prefs.effective_theme());
-        let mut header = div()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap(px(8.))
-            .px(px(8.))
-            .py(px(4.))
-            .min_h(px((self.prefs.ui_size * 1.45 + 14.).max(36.)))
-            .border_b_1()
-            .border_color(p.border)
-            .bg(p.surface);
-        if let Some(pane) = self.active_pane() {
-            let owner = pane.owner;
-            let local = matches!(pane.spec, SessionSpec::Local { .. });
-            let identity = if let SessionSpec::Ssh { profile, .. } = &pane.spec {
-                profile.address()
-            } else {
-                "localhost".into()
-            };
-            // This lightning control reflects connection state; the tooltip names its action:
-            // success when connected, primary while connecting, danger when disconnected.
-            let state_control = (!local).then(|| match pane.state {
-                ConnectionState::Connected => self
-                    .button(("disconnect-session", owner.session.as_u128() as u64), "")
-                    .svg_icon("icons/zap.svg")
-                    .ghost()
-                    .success()
-                    .tooltip(self.t("disconnect"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.backend.close(owner);
-                        if let Some(pane) = this.pane_mut(owner) {
-                            pane.state = ConnectionState::Disconnected;
-                            pane.files.loading = false;
-                            pane.files.request = None;
-                            pane.monitor_request = None;
-                            pane.pending_terminal = None;
-                            if let Some(terminal) = &pane.terminal {
-                                terminal.update(cx, |view, cx| {
-                                    view.connected = false;
-                                    cx.notify();
-                                });
-                            }
-                        }
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-                ConnectionState::Connecting
-                | ConnectionState::Authenticating
-                | ConnectionState::HostVerification
-                | ConnectionState::CredentialsRequired => self
-                    .button(("session-cancel", owner.session.as_u128() as u64), "")
-                    .svg_icon("icons/zap.svg")
-                    .ghost()
-                    .primary()
-                    .tooltip(self.t("cancel"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.backend.close(owner);
-                        if let Some(pane) = this.pane_mut(owner) {
-                            pane.state = ConnectionState::Cancelled;
-                            pane.pending_terminal = None;
-                        }
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-                _ => self
-                    .button(("session-reconnect", owner.session.as_u128() as u64), "")
-                    .svg_icon("icons/zap.svg")
-                    .ghost()
-                    .danger()
-                    .tooltip(self.t("reconnect"))
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.reconnect(owner, String::new(), false, w, cx)
-                    }))
-                    .into_any_element(),
-            });
-            header = header
-                .when_some(state_control, |h, control| h.child(control))
-                // The spacer keeps the controls right-aligned; only SSH
-                // panes carry the address label, the local toolbar starts
-                // directly with its buttons.
-                .child(div().min_w_0().flex_1().when(!local, |d| d.child(identity)));
-            header = header
-                // History is SSH-only; local pages carry no history entry.
-                // SSH sessions carry their own terminal encoding, set per session.
-                .when(!local, |h| {
-                    h.child(
-                        // The button label is the live encoding value, not an icon.
-                        self.button("ssh-encoding", pane.spec.encoding().label())
-                            .ghost()
-                            .tooltip(self.t("encoding"))
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                this.show_modal(
-                                    Modal::Encoding {
-                                        owner: Some(owner),
-                                        document: None,
-                                    },
-                                    w,
-                                    cx,
-                                )
-                            })),
-                    )
-                })
-                // Connection profiles are edited from the connection
-                // library; the session toolbar carries no edit entry.
-                .when(!local, |h| {
-                    h.child(
-                        self.button("ssh-history", "")
-                            .svg_icon("icons/history.svg")
-                            .ghost()
-                            .tooltip(self.t("history"))
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                this.open_history(w, cx);
-                            })),
-                    )
-                    .child(
-                        self.button("ssh-files", "")
-                            .svg_icon("icons/folder-tree.svg")
-                            .ghost()
-                            .selected(pane.files_open)
-                            .tooltip(self.t("files"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_files_panel(cx);
-                            })),
-                    )
-                    .child(
-                        self.button("ssh-system", "")
-                            .svg_icon("icons/hard-drive.svg")
-                            .ghost()
-                            .selected(pane.tool.is_some())
-                            .tooltip(self.t("system"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.active_tool().is_some() {
-                                    this.set_active_tool(None, cx);
-                                } else {
-                                    this.set_active_tool(Some(Tool::System), cx);
-                                }
-                                this.changed(cx);
-                            })),
-                    )
-                });
-        }
-        header.into_any_element()
     }
     fn render_pane(&self, pane: &Pane, active: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = theme::Palette::new(self.prefs.effective_theme());
@@ -1459,7 +1470,7 @@ impl Workbench {
                     }),
             );
         } else {
-            center = center.child(div().flex_1().bg(p.terminal));
+            center = center.child(self.pending_session(pane));
         }
         let label = self.pane_label(pane);
         div()
@@ -1476,30 +1487,52 @@ impl Workbench {
                         div()
                             .flex()
                             .items_center()
-                            // Pane strip: 2px vertical and 4px horizontal
-                            // insets around a 20px close button (one tier
-                            // below the standard 24px controls).
-                            .py(px(2.))
-                            .px(px(4.))
-                            .bg(if active { p.selected } else { p.surface })
-                            // The pane title is plain text on the left; only the
-                            // close button on the right is interactive.
+                            .gap(px(theme::SPACE_SMALL))
+                            .px(px(theme::SPACE_SMALL))
+                            .bg(if active { p.selected } else { p.subtle })
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h(px(20.))
-                                    .flex()
-                                    .items_center()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .child(label),
+                                controls::Button::selectable_row(
+                                    ("focus-pane", owner.session.as_u128() as u64),
+                                    p,
+                                    active,
+                                )
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .h(px(self.input_height()))
+                                .gap(px(theme::SPACE_CONTROL))
+                                .px(px(theme::SPACE_SMALL))
+                                .text_color(if active { p.accent } else { p.muted })
+                                .child(
+                                    gpui_component::Icon::new(IconName::SquareTerminal)
+                                        .size(px(self.prefs.ui_size)),
+                                )
+                                .child(div().min_w_0().truncate().child(label))
+                                .tooltip({
+                                    let hint = format!(
+                                        "{} · {}",
+                                        self.t("focus_pane"),
+                                        self.pane_tooltip(pane)
+                                    );
+                                    move |w, cx| {
+                                        gpui_component::tooltip::Tooltip::new(hint.clone())
+                                            .build(w, cx)
+                                    }
+                                })
+                                .on_click(cx.listener(
+                                    move |this, _, w, cx| {
+                                        this.activate_pane(owner, w, cx);
+                                    },
+                                )),
                             )
+                            .child(self.focus_button(owner, cx).p_0().h(px(20.)).w(px(20.)))
                             .child(
                                 self.button(("close-pane", owner.session.as_u128() as u64), "")
                                     .icon(IconName::Close)
                                     .ghost()
+                                    .p_0()
+                                    .tooltip(self.t("close_pane"))
                                     .h(px(20.))
                                     .w(px(20.))
                                     .on_click(cx.listener(move |this, _, w, cx| {
@@ -2004,20 +2037,64 @@ impl Workbench {
     }
     fn render_center(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(tab) = self.tabs.get(self.active) else {
+            let p = theme::Palette::new(self.prefs.effective_theme());
+            let keys = if cfg!(target_os = "macos") {
+                ["⌘T", "⇧⌘O", "⌘N"]
+            } else {
+                ["Ctrl+Shift+T", "Ctrl+Shift+O", "Ctrl+Shift+N"]
+            };
+            let entry = |button: controls::Button, key: &'static str| {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(theme::SPACE_SECTION))
+                    .child(button)
+                    .child(div().text_color(p.muted).child(key))
+            };
             return div()
                 .size_full()
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(8.))
+                .bg(p.terminal)
+                .gap(px(theme::SPACE_SECTION))
+                .child(session_bar::app_mark(48., p))
                 .child(
-                    self.button("start-local", self.t("new_local"))
-                        .primary()
-                        .on_click(cx.listener(|this, _, w, cx| this.new_local(w, cx))),
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(self.prefs.ui_size + 4.))
+                        .child(self.t("start")),
                 )
                 .child(
-                    self.button("start-ssh", self.t("connections"))
-                        .on_click(cx.listener(|this, _, w, cx| this.toggle_sidebar(w, cx))),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(theme::SPACE_CONTROL))
+                        .child(entry(
+                            self.button("start-local", self.t("new_local"))
+                                .icon(IconName::SquareTerminal)
+                                .primary()
+                                .on_click(cx.listener(|this, _, w, cx| this.new_local(w, cx))),
+                            keys[0],
+                        ))
+                        .child(entry(
+                            self.button("start-ssh", self.t("connection_library"))
+                                .svg_icon("icons/server.svg")
+                                .ghost()
+                                .on_click(cx.listener(|this, _, w, cx| this.toggle_sidebar(w, cx))),
+                            keys[1],
+                        ))
+                        .child(entry(
+                            self.button("start-profile", self.t("new_ssh"))
+                                .icon(IconName::Plus)
+                                .ghost()
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.profile_form(None, None, w, cx)
+                                })),
+                            keys[2],
+                        )),
                 )
                 .into_any_element();
         };
@@ -2026,10 +2103,13 @@ impl Workbench {
         let local_tab = self
             .active_pane()
             .is_some_and(|p| matches!(p.spec, SessionSpec::Local { .. }));
+        if local_tab && tab.terminal_only {
+            return self.render_pane(&tab.panes[tab.active], true, cx);
+        }
         let toolbar_height = if local_tab {
             0.
         } else {
-            (self.prefs.ui_size * 1.45 + 14.).max(36.)
+            self.session_bar_height()
         };
         let min = self.layout_minimum(&tab.layout);
         let area = size(
@@ -2079,13 +2159,21 @@ impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "macos")]
         self.tab_strip.control_bounds.borrow_mut().clear();
+        #[cfg(debug_assertions)]
+        if let Some(qa) = &mut self.qa {
+            qa.header_controls.clear();
+            qa.session_controls.clear();
+            qa.connection_toolbar.clear();
+        }
         window.set_rem_size(px(self.prefs.ui_size / 0.875));
         let p = theme::Palette::new(self.prefs.effective_theme());
         let measure = cx.entity();
         let remote = self
             .active_pane()
             .is_some_and(|pane| matches!(pane.spec, SessionSpec::Ssh { .. }));
-        let files_open = remote && self.active_pane().is_some_and(|pane| pane.files_open);
+        let files_open = remote
+            && !self.terminal_only()
+            && self.active_pane().is_some_and(|pane| pane.files_open);
         let mut body = div().flex().flex_1().min_w_0().min_h_0().child(
             div()
                 .flex()
@@ -2229,13 +2317,14 @@ impl Render for Workbench {
         }
         // Keep tab widths out of the toolbar's intrinsic minimum size.
         // Windows keeps a client-drawn caption with explicitly queued native operations.
-        let logo = div().flex().items_center().flex_shrink_0().px_2().child(
-            gpui::svg()
-                .path("mantash-mark.svg")
-                .size(px(self.prefs.ui_size + 8.))
-                .text_color(p.accent),
-        );
+        let logo = div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .px(px(theme::SPACE_PANEL))
+            .child(session_bar::app_mark(self.prefs.ui_size + 14., p));
         let logo = self.header_control("app-mark", logo, cx);
+        let icon_side = self.controls_height();
         let header = div()
             .flex()
             .absolute()
@@ -2306,8 +2395,8 @@ impl Render for Workbench {
                     .flex()
                     .flex_shrink_0()
                     .items_center()
-                    .gap(px(4.))
-                    .pl(px(8.))
+                    .gap(px(theme::SPACE_SMALL))
+                    .pl(px(theme::SPACE_CONTROL))
                     .pr(px(theme::HEADER_END_PADDING))
                     // Local tabs carry their split controls here, left of the
                     // new-terminal button; the local page itself has no
@@ -2317,95 +2406,139 @@ impl Render for Workbench {
                             .is_some_and(|p| matches!(p.spec, SessionSpec::Local { .. })),
                         |controls| {
                             let count = self.tabs[self.active].panes.len();
-                            controls.children(
-                                [
-                                    (Split::Horizontal, IconName::PanelRight, "split-right"),
-                                    (Split::Vertical, IconName::PanelBottom, "split-down"),
-                                ]
-                                .map(|(axis, icon, key)| {
-                                    self.header_control(
-                                        key,
-                                        self.button(key, "")
-                                            .icon(icon)
-                                            .ghost()
-                                            .primary()
-                                            .h(px(self.controls_height()))
-                                            .disabled(count >= MAX_LOCAL_PANES)
-                                            .tooltip(self.t(match axis {
-                                                Split::Horizontal => "split_right",
-                                                Split::Vertical => "split_down",
-                                            }))
-                                            .on_click(cx.listener(move |this, _, w, cx| {
-                                                this.split(axis, None, w, cx)
-                                            })),
-                                        cx,
-                                    )
-                                }),
-                            )
+                            controls
+                                .children(
+                                    [
+                                        (Split::Horizontal, IconName::PanelRight, "split-right"),
+                                        (Split::Vertical, IconName::PanelBottom, "split-down"),
+                                    ]
+                                    .map(
+                                        |(axis, icon, key)| {
+                                            self.header_control(
+                                                key,
+                                                self.toolbar_icon(
+                                                    key,
+                                                    icon_side,
+                                                    match axis {
+                                                        Split::Horizontal => {
+                                                            self.shortcut_hint("split_right", "D")
+                                                        }
+                                                        Split::Vertical => format!(
+                                                            "{}  {}",
+                                                            self.t("split_down"),
+                                                            if cfg!(target_os = "macos") {
+                                                                "⇧⌘D"
+                                                            } else {
+                                                                "Ctrl+Alt+D"
+                                                            }
+                                                        ),
+                                                    },
+                                                )
+                                                .icon(icon)
+                                                .ghost()
+                                                .disabled(count >= MAX_LOCAL_PANES)
+                                                .on_click(cx.listener(move |this, _, w, cx| {
+                                                    this.split(axis, None, w, cx)
+                                                })),
+                                                cx,
+                                            )
+                                        },
+                                    ),
+                                )
+                                .child(session_bar::divider(p))
                         },
                     )
                     .child(
                         self.header_control(
+                            "quick-jump",
+                            self.toolbar_icon(
+                                "quick-jump",
+                                icon_side,
+                                self.shortcut_hint("quick_jump", "K"),
+                            )
+                            .icon(IconName::Search)
+                            .ghost()
+                            .on_click(cx.listener(|this, _, w, cx| this.open_quick_jump(w, cx))),
+                            cx,
+                        ),
+                    )
+                    .child(
+                        self.header_control(
                             "new-local",
-                            self.button("new-local", "")
-                                .icon(IconName::Plus)
-                                .ghost()
-                                .primary()
-                                .h(px(self.controls_height()))
-                                .tooltip(self.t("new_local"))
-                                .on_click(cx.listener(|this, _, w, cx| this.new_local(w, cx))),
+                            self.toolbar_icon(
+                                "new-local",
+                                icon_side,
+                                self.shortcut_hint("new_local", "T"),
+                            )
+                            .icon(IconName::SquareTerminal)
+                            .ghost()
+                            .on_click(cx.listener(|this, _, w, cx| this.new_local(w, cx))),
                             cx,
                         ),
                     )
                     .child(
                         self.header_control(
                             "connections",
-                            self.button("connections", "")
-                                .svg_icon("icons/server.svg")
-                                .ghost()
-                                .h(px(self.controls_height()))
-                                .on_click(cx.listener(|this, _, w, cx| this.toggle_sidebar(w, cx))),
+                            self.toolbar_icon(
+                                "connections",
+                                icon_side,
+                                format!(
+                                    "{}  {}",
+                                    self.t("connection_library"),
+                                    if cfg!(target_os = "macos") {
+                                        "⇧⌘O"
+                                    } else {
+                                        "Ctrl+Shift+O"
+                                    },
+                                ),
+                            )
+                            .svg_icon("icons/server.svg")
+                            .primary()
+                            .on_click(cx.listener(|this, _, w, cx| this.toggle_sidebar(w, cx))),
                             cx,
                         ),
                     )
+                    .child(session_bar::divider(p))
                     .child(
                         self.header_control(
                             "theme-toggle",
-                            self.button("theme-toggle", "")
-                                .svg_icon(if self.prefs.effective_theme() == Theme::Night {
-                                    "icons/sun.svg"
-                                } else {
-                                    "icons/moon.svg"
-                                })
-                                .ghost()
-                                .h(px(self.controls_height()))
-                                .tooltip(self.t(if self.prefs.effective_theme() == Theme::Night {
+                            self.toolbar_icon(
+                                "theme-toggle",
+                                icon_side,
+                                self.t(if self.prefs.effective_theme() == Theme::Night {
                                     "day"
                                 } else {
                                     "night"
-                                }))
-                                .on_click(cx.listener(|this, _, w, cx| {
-                                    this.prefs.theme =
-                                        if this.prefs.effective_theme() == Theme::Night {
-                                            Theme::Day
-                                        } else {
-                                            Theme::Night
-                                        };
-                                    this.prefs.follow_system_theme = false;
-                                    this.apply_preferences(w, cx);
-                                })),
+                                }),
+                            )
+                            .icon(if self.prefs.effective_theme() == Theme::Night {
+                                IconName::Sun
+                            } else {
+                                IconName::Moon
+                            })
+                            .ghost()
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                let theme = if this.prefs.effective_theme() == Theme::Night {
+                                    Theme::Day
+                                } else {
+                                    Theme::Night
+                                };
+                                this.select_theme(theme, w, cx);
+                            })),
                             cx,
                         ),
                     )
                     .child(
                         self.header_control(
                             "settings",
-                            self.button("settings", "")
-                                .icon(IconName::Settings)
-                                .ghost()
-                                .h(px(self.controls_height()))
-                                .tooltip(self.t("settings"))
-                                .on_click(cx.listener(|this, _, w, cx| this.open_settings(w, cx))),
+                            self.toolbar_icon(
+                                "settings",
+                                icon_side,
+                                self.shortcut_hint("settings", ","),
+                            )
+                            .icon(IconName::Settings)
+                            .ghost()
+                            .on_click(cx.listener(|this, _, w, cx| this.open_settings(w, cx))),
                             cx,
                         ),
                     )
@@ -2413,11 +2546,9 @@ impl Render for Workbench {
                         toolbar.child(
                             self.header_control(
                                 "about",
-                                self.button("about", "")
+                                self.toolbar_icon("about", icon_side, self.t("about_mantash"))
                                     .icon(IconName::Info)
                                     .ghost()
-                                    .h(px(self.controls_height()))
-                                    .tooltip(self.t("about_mantash"))
                                     .on_click(cx.listener(|this, _, w, cx| {
                                         this.show_modal(Modal::About, w, cx);
                                     })),
@@ -2432,7 +2563,7 @@ impl Render for Workbench {
                 .items_center()
                 .flex_shrink_0()
                 .h(px(self.toolbar_height()))
-                .bg(p.surface)
+                .bg(p.background)
                 .border_b_1()
                 .border_color(p.border)
                 .child(div().relative().flex_1().min_w_0().h_full().child(header))
@@ -2441,7 +2572,7 @@ impl Render for Workbench {
         } else {
             TitleBar::new()
                 .h(px(self.toolbar_height()))
-                .bg(p.surface)
+                .bg(p.background)
                 .border_b_1()
                 .border_color(p.border)
                 .child(div().relative().flex_1().min_w_0().h_full().child(header))
@@ -2470,6 +2601,11 @@ impl Render for Workbench {
             .on_action(cx.listener(|this, _: &NewSsh, w, cx| {
                 if this.modal.is_none() {
                     this.profile_form(None, None, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &QuickJump, w, cx| {
+                if this.modal.is_none() {
+                    this.open_quick_jump(w, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenConnections, w, cx| {
@@ -2602,58 +2738,12 @@ impl Render for Workbench {
                     this.set_tool(Tool::System, cx);
                 }
             }))
-            // File-list context menu: actions carry their owning pane so a
-            // menu left open across a tab switch cannot hit the wrong pane.
-            .on_action(cx.listener(|this, action: &FileMenuPreview, w, cx| {
-                if let Some(path) = this
-                    .pane(action.owner)
-                    .and_then(|pane| pane.files.edit_target())
-                {
-                    this.open_document(
-                        action.owner,
-                        path,
-                        crate::files::OpenIntent::Preview,
-                        w,
-                        cx,
-                    );
-                }
-            }))
-            .on_action(cx.listener(|this, action: &FileMenuEdit, w, cx| {
-                // Re-resolve the single-file target at execution time; a menu
-                // left open across selection or directory changes stays inert.
-                if let Some(path) = this
-                    .pane(action.owner)
-                    .and_then(|pane| pane.files.edit_target())
-                {
-                    this.open_document(action.owner, path, crate::files::OpenIntent::Edit, w, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, action: &FileMenuDownload, w, cx| {
-                this.choose_transfer(action.owner, false, true, w, cx);
-            }))
-            .on_action(cx.listener(|this, action: &FileMenuCopy, _, cx| {
-                this.mark_file_selection(action.owner, ClipboardMode::Copy, cx);
-            }))
-            .on_action(cx.listener(|this, action: &FileMenuMove, _, cx| {
-                this.mark_file_selection(action.owner, ClipboardMode::Move, cx);
-            }))
-            .on_action(cx.listener(|this, action: &FileMenuPaste, _, cx| {
-                this.paste_file_clipboard(action.owner, cx);
-            }))
+            .on_action(cx.listener(Self::perform_file_menu))
             .on_action(
-                cx.listener(|this, action: &FileMenuCancelClipboard, _, cx| {
-                    this.cancel_file_clipboard(action.owner, cx);
+                cx.listener(|this, _: &ToggleTerminalFocus, w, cx| {
+                    this.toggle_terminal_focus(w, cx)
                 }),
             )
-            .on_action(cx.listener(|this, action: &FileMenuRename, w, cx| {
-                this.file_name_form(action.owner, true, w, cx);
-            }))
-            .on_action(cx.listener(|this, action: &FileMenuDelete, w, cx| {
-                this.review_file_delete(action.owner, w, cx);
-            }))
-            .on_action(cx.listener(|this, action: &FileMenuMkdir, w, cx| {
-                this.file_name_form(action.owner, false, w, cx);
-            }))
             .on_action(cx.listener(|this, _: &NextPane, w, cx| {
                 if this.modal.is_none() {
                     this.invalidate_commit_navigation();
@@ -2815,7 +2905,12 @@ pub fn bind_keys(cx: &mut App) {
     };
     cx.bind_keys([
         KeyBinding::new(&format!("{primary}-t"), NewLocal, Some("MantaSH")),
+        KeyBinding::new(&format!("{primary}-k"), QuickJump, Some("MantaSH")),
+        #[cfg(target_os = "windows")]
+        KeyBinding::new("ctrl-shift-p", OpenWindowControls, Some("MantaSH")),
         KeyBinding::new(&format!("{primary}-n"), NewSsh, Some("MantaSH")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-enter", ToggleTerminalFocus, Some("MantaSH")),
         KeyBinding::new(
             if cfg!(target_os = "macos") {
                 "cmd-shift-o"
@@ -2871,6 +2966,15 @@ pub fn bind_keys(cx: &mut App) {
             Some("MantaSH"),
         ),
         KeyBinding::new("ctrl-tab", NextPane, Some("MantaSH")),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-shift-enter"
+            } else {
+                "ctrl-shift-enter"
+            },
+            ToggleTerminalFocus,
+            Some("MantaSH"),
+        ),
         KeyBinding::new("enter", OpenResourceDetails, Some("MantaSHResource")),
         KeyBinding::new("space", OpenResourceDetails, Some("MantaSHResource")),
         KeyBinding::new("escape", Escape, Some("MantaSHModal")),
@@ -2929,10 +3033,12 @@ pub(super) fn menus(language: Language, cx: &mut App) {
             items: vec![
                 MenuItem::action(t("new_local"), NewLocal),
                 MenuItem::action(t("new_ssh"), NewSsh),
+                MenuItem::action(t("quick_jump"), QuickJump),
                 MenuItem::action(t("connection_library"), OpenConnections),
                 MenuItem::separator(),
                 MenuItem::action(t("split_right"), SplitRight),
                 MenuItem::action(t("split_down"), SplitDown),
+                MenuItem::action(t("toggle_focus"), ToggleTerminalFocus),
                 MenuItem::separator(),
                 MenuItem::action(t("close"), CloseActive),
             ],

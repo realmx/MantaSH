@@ -96,15 +96,39 @@ pub enum Command {
 
 /// Fit a requested size into the work area and align it with equal opposite margins when centered.
 fn place(area: Rect, width: f32, height: f32, position: Position) -> Rect {
-    let width = width.max(MIN_WIDTH).min(area.width);
-    let height = height.max(MIN_HEIGHT).min(area.height);
+    // Round before capping: physical pixels divided by a Windows DPI scale
+    // often leave a fractional work area smaller than the nominal minimum.
+    let width = width.max(MIN_WIDTH).round().min(area.width);
+    let height = height.max(MIN_HEIGHT).round().min(area.height);
     let (x, y) = position.factors();
     Rect {
-        x: (area.x + (area.width - width) * x).round(),
-        y: (area.y + (area.height - height) * y).round(),
-        width: width.round(),
-        height: height.round(),
+        x: align(area.x, area.width - width, x),
+        y: align(area.y, area.height - height, y),
+        width,
+        height,
     }
+}
+
+fn align(origin: f32, spare: f32, factor: f32) -> f32 {
+    (origin + spare * factor)
+        .round()
+        .clamp(origin, origin + spare.max(0.))
+}
+
+/// Keep startup and minimum sizes consistent on high-DPI Windows displays.
+/// GPUI supplies logical monitor bounds, including the taskbar and frame.
+pub fn windows_startup(frame: Rect, screen: Rect) -> (Rect, (f32, f32)) {
+    let area = Rect {
+        x: screen.x + 8.,
+        y: screen.y + 8.,
+        width: (screen.width - 16.).max(1.),
+        height: (screen.height - 64.).max(1.),
+    };
+    let bounded = target(Command::Restore, frame, area, Some(frame)).unwrap_or(area);
+    (
+        bounded,
+        (MIN_WIDTH.min(area.width), MIN_HEIGHT.min(area.height)),
+    )
 }
 
 /// Compute a bounded target without changing restore history; the caller commits that only after success.
@@ -142,8 +166,12 @@ pub fn target(
                 .ok_or("window_no_restore")?;
             let size = centered(saved.width, saved.height);
             Rect {
-                x: saved.x.clamp(area.x, area.x + area.width - size.width),
-                y: saved.y.clamp(area.y, area.y + area.height - size.height),
+                x: saved
+                    .x
+                    .clamp(area.x, area.x + (area.width - size.width).max(0.)),
+                y: saved
+                    .y
+                    .clamp(area.y, area.y + (area.height - size.height).max(0.)),
                 ..size
             }
         }

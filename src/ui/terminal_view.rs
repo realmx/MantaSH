@@ -259,9 +259,18 @@ impl TerminalView {
         }
         Some(cached)
     }
+    /// Input locks are scoped to one live terminal and clear unfinished IME state.
+    pub(super) fn toggle_input_lock(&mut self, cx: &mut Context<Self>) {
+        self.session.set_input_locked(!self.session.input_locked());
+        self.preedit.clear();
+        self.preedit_selection = 0..0;
+        self.click_start = None;
+        self.mouse_reporting = false;
+        cx.notify();
+    }
     /// Send typed text after IME commit. It is never added directly to history.
     pub fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        if !self.connected {
+        if !self.connected || self.session.input_locked() {
             return;
         }
         let mut terminal = self.session.terminal.lock();
@@ -280,7 +289,7 @@ impl TerminalView {
     }
     /// Paste through the terminal's bracketed-paste rules.
     pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        if !self.connected {
+        if !self.connected || self.session.input_locked() {
             return;
         }
         let result = self.session.terminal.lock().paste(text);
@@ -336,7 +345,7 @@ impl TerminalView {
             return;
         }
         let mode = *self.session.terminal.lock().term.mode();
-        if self.connected {
+        if self.connected && !self.session.input_locked() {
             if let Some(bytes) =
                 terminal::key_bytes(&key.key, mods.control, mods.alt, mods.shift, mode)
             {
@@ -356,7 +365,7 @@ impl TerminalView {
         )
     }
     fn mouse_sequence(&self, button: u8, col: usize, row: usize, release: bool) -> Option<Vec<u8>> {
-        if !self.preferences.mouse_reporting {
+        if self.session.input_locked() || !self.preferences.mouse_reporting {
             return None;
         }
         crate::terminal_io::mouse_bytes(
@@ -494,6 +503,7 @@ impl TerminalView {
                 self.session.input(bytes);
             }
         } else if self.connected
+            && !self.session.input_locked()
             && self.preedit.is_empty()
             && !event.modifiers.shift
             && !self.click_moved
@@ -558,13 +568,13 @@ impl TerminalView {
 fn ansi_color(color: Color, palette: Palette, theme: Theme) -> Hsla {
     let base = if theme == Theme::Day {
         [
-            0x242c3a, 0xb03036, 0x287447, 0x866214, 0x285ab5, 0x86469b, 0x187380, 0x626f80,
-            0x626f80, 0xc93642, 0x338351, 0x936d13, 0x326bd0, 0x9953b0, 0x16808e, 0xd1d8e3,
+            0x26253a, 0xb32b4a, 0x086846, 0x88400f, 0x305eb2, 0x5e49bd, 0x006371, 0x595b72,
+            0x66677e, 0xc53653, 0x097752, 0x945906, 0x416aca, 0x8357b6, 0x08747f, 0xddddea,
         ]
     } else {
         [
-            0x242c3a, 0xeb817f, 0x8acc95, 0xe0bd74, 0x8daff0, 0xcaa0e0, 0x79c8cc, 0xdce3ed,
-            0xa2aec0, 0xffa39a, 0x9edbab, 0xecd397, 0xaac6fa, 0xdeb9ec, 0x9cdddc, 0xf5f7fb,
+            0x38384a, 0xff8797, 0x62dcb4, 0xffa679, 0x87b5fd, 0xbaaaff, 0x72dbea, 0xe8e9f5,
+            0xa3a6bb, 0xffa2af, 0x82e6c5, 0xffcf8e, 0xaaccff, 0xd5baff, 0xa3ecf6, 0xfafaff,
         ]
     };
     match color {
@@ -646,10 +656,12 @@ impl Render for TerminalView {
                 };
                 let (col, row) = this.cell_at(e.position);
                 let mode = *this.session.terminal.lock().term.mode();
-                let reporting = this.preferences.mouse_reporting
+                let reporting = !this.session.input_locked()
+                    && this.preferences.mouse_reporting
                     && !e.modifiers.shift
                     && mode.intersects(TermMode::MOUSE_MODE);
-                let alternate = !e.modifiers.shift
+                let alternate = !this.session.input_locked()
+                    && !e.modifiers.shift
                     && !reporting
                     && mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL);
                 let route = if reporting {
@@ -1075,6 +1087,9 @@ impl EntityInputHandler for TerminalView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.session.input_locked() {
+            return;
+        }
         let mut utf16: Vec<u16> = self.preedit.encode_utf16().collect();
         let range = range.unwrap_or(0..utf16.len());
         let start = range.start.min(utf16.len());

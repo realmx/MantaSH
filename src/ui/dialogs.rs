@@ -80,6 +80,7 @@ pub(super) enum Modal {
         reply: Option<tokio::sync::oneshot::Sender<crate::credentials::CredentialReply>>,
     },
     Connections,
+    QuickJump(quick::QuickJump),
     LocalHistory(history::HistoryTarget),
     DeleteHistory {
         owner: Owner,
@@ -217,6 +218,7 @@ impl Modal {
             Modal::Settings | Modal::Update => 520.,
             Modal::Profile(_) | Modal::Trust { .. } => 560.,
             Modal::Connections
+            | Modal::QuickJump(_)
             | Modal::LocalHistory(_)
             | Modal::SystemTools { .. }
             | Modal::ProcessDetails { .. }
@@ -263,6 +265,7 @@ impl Modal {
         match self {
             Modal::Credentials { .. } => "credentials",
             Modal::Connections => "connections",
+            Modal::QuickJump(_) => "quick_jump",
             Modal::LocalHistory(_) => "history",
             Modal::DeleteHistory { .. } => "delete_history",
             Modal::FollowLink { .. } => "follow_link",
@@ -485,6 +488,7 @@ impl Workbench {
         };
         match modal {
             Modal::Connections => self.connection_search.focus_handle(cx).focus(window),
+            Modal::QuickJump(jump) => jump.input.focus_handle(cx).focus(window),
             Modal::Credentials { secret, .. } => secret.focus_handle(cx).focus(window),
             Modal::Profile(form) => {
                 let input = if form.reconnect.is_some() {
@@ -1150,7 +1154,7 @@ impl Workbench {
         };
         let owner = *owner;
         let profile = self.pane(owner).and_then(|pane| match &pane.spec {
-            SessionSpec::Ssh { profile, .. } => Some(profile.clone()),
+            SessionSpec::Ssh { profile, .. } if !pane.temporary_ssh => Some(profile.clone()),
             _ => None,
         });
         if let Some(profile) = profile {
@@ -1356,7 +1360,10 @@ impl Workbench {
                         tab.layout = layout;
                     }
                 }
-                tab.panes.retain(|p| !owners.contains(&p.owner));
+                if tab.panes.iter().any(|p| owners.contains(&p.owner)) {
+                    tab.terminal_only = false;
+                    tab.panes.retain(|p| !owners.contains(&p.owner));
+                }
                 tab.active = active
                     .and_then(|o| tab.panes.iter().position(|p| p.owner == o))
                     .unwrap_or(tab.active.min(tab.panes.len().saturating_sub(1)));
@@ -1432,7 +1439,20 @@ impl Workbench {
                     let path = paths[0].clone();
                     Some(
                         runtime
-                            .spawn_blocking(move || connections::preview_file(&path, &profiles))
+                            .spawn_blocking(move || {
+                                let name = path.file_name().unwrap_or_default();
+                                if name.eq_ignore_ascii_case("hosts.sqlite3") {
+                                    crate::host_import::preview(&path, &profiles)
+                                } else if path.extension().is_some_and(|e| {
+                                    ["db", "sqlite", "sqlite3"]
+                                        .iter()
+                                        .any(|ext| e.eq_ignore_ascii_case(ext))
+                                }) {
+                                    anyhow::bail!("Unsupported database format");
+                                } else {
+                                    connections::preview_file(&path, &profiles)
+                                }
+                            })
                             .await,
                     )
                 }
@@ -1452,8 +1472,10 @@ impl Workbench {
                         window,
                         cx,
                     ),
-                    Some(Ok(Err(error))) => this.notice = Some(error.to_string()),
-                    Some(Err(_)) => this.notice = Some(this.t("import_failed").into()),
+                    Some(Ok(Err(_))) | Some(Err(_)) => {
+                        let text = this.t("import_failed");
+                        this.notice = Some(text.into());
+                    }
                     None => {}
                 }
                 cx.notify();
@@ -1511,7 +1533,11 @@ impl Workbench {
             .flex_col()
             .gap(px(theme::SPACE_SMALL))
             .w_full()
-            .child(div().child(self.t("password").to_string()))
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(self.t("password")),
+            )
             .child(
                 div()
                     .flex()
@@ -1650,7 +1676,11 @@ impl Workbench {
             .flex_col()
             .gap(px(theme::SPACE_SMALL))
             .w_full()
-            .child(div().child(label.to_string()))
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(label.to_string()),
+            )
             .child(self.input_box(input).text_size(px(self.prefs.ui_size)))
     }
     pub(super) fn button(
@@ -1816,6 +1846,7 @@ impl Workbench {
         let closable_dialog = matches!(
             modal,
             Modal::About
+                | Modal::QuickJump(_)
                 | Modal::Encoding { .. }
                 | Modal::Transfer { .. }
                 | Modal::LocalHistory(_)
@@ -1859,12 +1890,7 @@ impl Workbench {
                 title = self.t("about_mantash").into();
                 body = body
                     .items_center()
-                    .child(
-                        gpui::svg()
-                            .path("mantash-mark.svg")
-                            .size(px(36.))
-                            .text_color(p.accent),
-                    )
+                    .child(session_bar::app_mark(36., p))
                     .child(div().text_size(px(18.)).child("MantaSH"))
                     .child(div().text_color(p.muted).child(format!(
                                 "{} · {}",
@@ -1888,7 +1914,7 @@ impl Workbench {
                 footer = self.window_footer(window, cx);
             }
             Modal::Credentials {
-                owner: _,
+                owner,
                 secret,
                 show_secret,
                 ..
@@ -1941,12 +1967,15 @@ impl Workbench {
                         ),
                     );
                 // This attempt retains the credential policy captured before connecting.
-                footer = footer.child(
-                    self.button("edit-credential-connection", self.t("edit"))
-                        .on_click(
-                            cx.listener(|this, _, w, cx| this.edit_credential_connection(w, cx)),
-                        ),
-                );
+                if self.pane(*owner).is_some_and(|pane| !pane.temporary_ssh) {
+                    footer =
+                        footer.child(
+                            self.button("edit-credential-connection", self.t("edit"))
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.edit_credential_connection(w, cx)
+                                })),
+                        );
+                }
                 footer = footer.child(
                     self.button("submit-credentials", self.t("connect"))
                         .success()
@@ -1957,6 +1986,11 @@ impl Workbench {
             Modal::Connections => {
                 title = self.t("connection_library").into();
                 body = body.child(self.render_connection_library(window, cx));
+            }
+            Modal::QuickJump(jump) => {
+                title = self.t("quick_jump").into();
+                body = body.child(self.render_quick_jump(jump, window, cx));
+                footer_hidden = true;
             }
             Modal::LocalHistory(target) => {
                 let target = *target;
@@ -2066,7 +2100,6 @@ impl Workbench {
                     )
                     .child(
                         self.button("save-only", self.t("save"))
-                            .success()
                             .disabled(self.modal_commit.busy())
                             .on_click(
                                 cx.listener(|this, _, w, cx| this.submit_profile(false, w, cx)),
@@ -2081,7 +2114,7 @@ impl Workbench {
                                 "save_connect"
                             }),
                         )
-                        .success()
+                        .primary()
                         .disabled(self.modal_commit.busy())
                         .on_click(cx.listener(|this, _, w, cx| this.submit_profile(true, w, cx))),
                     );
@@ -2093,6 +2126,8 @@ impl Workbench {
                     .items_center()
                     .child(
                         self.button("reset-settings", self.t("reset_defaults"))
+                            .icon(IconName::Undo)
+                            .ghost()
                             .warning()
                             .on_click(cx.listener(|this, _, w, cx| this.reset_settings(w, cx))),
                     )
@@ -3722,7 +3757,14 @@ impl Workbench {
         div()
             .absolute()
             .inset_0()
-            .bg(gpui::black().opacity(if resource_dialog { 0.2 } else { 0.28 }))
+            .bg(
+                gpui::black().opacity(match (self.prefs.effective_theme(), resource_dialog) {
+                    (Theme::Night, true) => 0.34,
+                    (Theme::Night, false) => 0.5,
+                    (Theme::Day, true) => 0.16,
+                    (Theme::Day, false) => 0.24,
+                }),
+            )
             .flex()
             .items_center()
             .justify_center()
@@ -3856,6 +3898,27 @@ impl Workbench {
                                     .flex()
                                     .items_center()
                                     .gap(px(theme::SPACE_CONTROL))
+                                    .when_some(
+                                        match modal {
+                                            Modal::Settings => Some(IconName::Settings),
+                                            Modal::QuickJump(_) => Some(IconName::Search),
+                                            Modal::Profile(_) | Modal::Connections => {
+                                                Some(IconName::Globe)
+                                            }
+                                            Modal::LocalHistory(_) => {
+                                                Some(IconName::SquareTerminal)
+                                            }
+                                            Modal::Editor { .. } => Some(IconName::File),
+                                            _ => None,
+                                        },
+                                        |row, icon| {
+                                            row.child(
+                                                gpui_component::Icon::new(icon)
+                                                    .size(px(self.prefs.ui_size + 2.))
+                                                    .text_color(p.accent),
+                                            )
+                                        },
+                                    )
                                     .child(
                                         div()
                                             .flex_1()
@@ -4036,6 +4099,7 @@ impl Workbench {
                                 .py(px(theme::SPACE_CONTROL))
                                 .border_t_1()
                                 .border_color(p.border)
+                                .bg(p.subtle)
                                 .child(footer),
                         )
                     })

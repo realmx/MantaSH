@@ -56,6 +56,32 @@ pub(super) struct Button {
     palette: super::theme::Palette,
 }
 impl Button {
+    /// Full-width content actions keep their own layout and focus handles. Unlike a
+    /// native button label, this wrapper does not squeeze a chart or a multiline row.
+    pub fn row(id: impl Into<ElementId>, palette: super::theme::Palette) -> Stateful<Div> {
+        Self::selectable_row(id, palette, false)
+    }
+
+    /// GPUI allows one hover handler. Resolve selection before registering it.
+    pub fn selectable_row(
+        id: impl Into<ElementId>,
+        palette: super::theme::Palette,
+        selected: bool,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .cursor_pointer()
+            .when(selected, |row| row.bg(palette.selected))
+            .hover(|style| {
+                style.bg(if selected {
+                    palette.selected
+                } else {
+                    palette.hover
+                })
+            })
+            .active(|style| style.bg(palette.selected))
+    }
+
     /// Build labels as explicit children so upstream style refinement cannot erase contrast or font size.
     pub fn new(
         id: impl Into<ElementId>,
@@ -134,12 +160,12 @@ impl Button {
                 foreground: colors.ink,
                 border: transparent,
                 hover: if self.tone == ButtonTone::Default {
-                    p.tab_hover
+                    p.hover
                 } else {
                     p.surface.blend(colors.ink.opacity(0.08))
                 },
                 active: if self.tone == ButtonTone::Default {
-                    p.tab_selected
+                    p.selected
                 } else {
                     p.surface.blend(colors.ink.opacity(0.14))
                 },
@@ -167,6 +193,10 @@ impl Button {
         if self.selected {
             paint.background = paint.active;
             paint.hover = paint.active;
+            if self.appearance == Appearance::Ghost && self.tone == ButtonTone::Default {
+                paint.foreground = p.accent;
+                paint.border = p.accent.opacity(0.35);
+            }
         }
         // Disabled is the same neutral state for all five tones and wins over
         // selection. No icon or lightweight rendering path may keep a live color.
@@ -628,13 +658,80 @@ mod tests {
                     let mut button = button(p, tone);
                     button.appearance = appearance;
                     let paint = button.colors();
-                    for surface in [p.background, p.surface, p.selected, p.tab_selected] {
+                    for surface in [
+                        p.background,
+                        p.surface,
+                        p.subtle,
+                        p.hover,
+                        p.selected,
+                        p.tab_selected,
+                    ] {
                         for background in [paint.background, paint.hover, paint.active] {
                             let ratio = contrast(paint.foreground, surface.blend(background));
                             assert!(ratio >= 4.5, "{theme:?} {tone:?}: contrast {ratio}");
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn workbench_text_and_selected_actions_stay_legible() {
+        for theme in [Theme::Day, Theme::Night] {
+            let p = Palette::new(theme);
+            for surface in [
+                p.background,
+                p.surface,
+                p.subtle,
+                p.hover,
+                p.terminal,
+                p.selected,
+                p.tab_selected,
+                p.tab_hover,
+                p.tab_close_hover,
+            ] {
+                for ink in [
+                    p.text,
+                    p.muted,
+                    p.accent,
+                    p.network_received,
+                    p.network_sent,
+                    p.error,
+                ] {
+                    assert!(
+                        contrast(ink, surface) >= 4.5,
+                        "{theme:?}: {ink:?} on {surface:?}"
+                    );
+                }
+            }
+            let on = button(p, ButtonTone::Default)
+                .ghost()
+                .selected(true)
+                .colors();
+            assert_eq!(on.background, p.selected);
+            assert_eq!(on.hover, on.background);
+            assert_eq!(on.foreground, p.accent);
+            assert_ne!(on.background, p.hover);
+            assert_ne!(
+                on.border,
+                button(p, ButtonTone::Default).ghost().colors().border
+            );
+        }
+    }
+
+    #[test]
+    fn overview_graphics_contrast_with_their_tracks_and_receive_fill() {
+        for theme in [Theme::Day, Theme::Night] {
+            let p = Palette::new(theme);
+            for percent in 0..=100 {
+                let fill = p.meter_color(f64::from(percent));
+                assert!(contrast(fill, p.border) >= 3., "{theme:?}: {percent}%");
+            }
+            assert_ne!(p.network_received, p.network_sent);
+            let area = p.subtle.blend(p.network_received.opacity(0.12));
+            for line in [p.network_received, p.network_sent] {
+                assert!(contrast(line, area) >= 3., "{theme:?}: {line:?}");
             }
         }
     }

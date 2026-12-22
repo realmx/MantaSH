@@ -29,8 +29,10 @@ class TabAcceptance(Acceptance):
         controls = header["controls"]
         # A local tab is active in these runs, so the two split controls sit
         # left of the new-terminal button (SSH tabs hide them).
-        expected = ["split-right", "split-down", "new-local", "connections", "settings"]
-        if set(controls) != set(expected):
+        expected = ["split-right", "split-down", "quick-jump", "new-local", "connections", "theme-toggle", "settings"]
+        if set(controls) != {"app-mark", *expected} or (
+            controls["app-mark"]["x"] + controls["app-mark"]["width"] > strip["x"] + 1
+        ):
             return False
         ordered = [controls[key] for key in expected]
         return (

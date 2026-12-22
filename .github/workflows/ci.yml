@@ -40,3 +40,31 @@ jobs:
           python3 -m unittest discover -s tests -p 'test_changelog.py'
           python3 -m py_compile scripts/release_version.py scripts/release_matrix.py scripts/package_release.py scripts/verify_macos_dmg.py scripts/release_notes.py scripts/update_homebrew_cask.py scripts/update_changelog.py
           python3 -m unittest discover -s tests -p 'test_release_*.py'
+
+  desktop:
+    name: Native desktop (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Check native desktop and tests
+        run: cargo check --locked --all-targets
+      - name: Test native terminal labels, window layout and desktop entry
+        run: cargo test --locked --lib --bin mantash --test desktop_entry --test processes --test window_layout
+      - name: Exercise Windows ConPTY and resize
+        if: runner.os == 'Windows'
+        run: cargo test --locked --test local_pty
+      - name: Install additional Windows ABI targets
+        if: runner.os == 'Windows'
+        run: rustup target add i686-pc-windows-msvc aarch64-pc-windows-msvc
+      - name: Check ConPTY bindings for Windows x86 and ARM64
+        if: runner.os == 'Windows'
+        run: |
+          cargo check --locked --target i686-pc-windows-msvc -p portable-pty
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo check --locked --target aarch64-pc-windows-msvc -p portable-pty

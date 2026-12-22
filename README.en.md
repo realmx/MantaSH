@@ -1,10 +1,10 @@
 # MantaSH
 
-![MantaSH Folded Summit logo](assets/mantash-128.png)
+![MantaSH wings logo](assets/wings/mantash.png)
 
 [中文](README.md)
 
-**MantaSH** is a native terminal workspace built with Rust and GPUI. It brings local Shells, SSH, remote files, editing and Linux host monitoring into one window.
+**MantaSH** is a native SSH workspace built with Rust and GPUI. Use local shells, connect over SSH, manage and edit files over SFTP, and monitor Linux hosts in one window.
 
 [![Checks](https://github.com/realmx/mantash/actions/workflows/ci.yml/badge.svg)](https://github.com/realmx/mantash/actions/workflows/ci.yml) [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
@@ -30,23 +30,25 @@ Alternatively, download the package for your architecture from [GitHub Releases]
 
 ## Capabilities
 
-- Local PTY terminals, tabs and Shell integration; each local tab supports up to ten horizontal, vertical or mixed panes. SSH tabs cannot be split.
-- SSH password authentication, host-fingerprint verification, reconnection and locally encrypted credentials; searchable profiles with sorting, cloning, multiple selection and CSV import/export.
-- SFTP browsing, copying, moving, renaming, deletion, uploads, downloads and background transfers; text editing up to 8 MB with strict encoding, session drafts and undoable basic formatting.
+- Local PTY terminals, tabs and shell integration; each local tab supports up to ten horizontal, vertical or mixed panes. SSH tabs cannot be split.
+- SSH password authentication, host fingerprint verification, reconnection and locally encrypted credentials; searchable profiles with sorting, cloning, multiple selection and CSV import/export.
+- SFTP browsing, copying, moving, renaming, deletion, uploads, downloads and background transfers; text editing up to 8 MB with strict encoding, in-session drafts and undoable basic formatting.
 - Shared SSH command history with search, copy, fill and explicit execution; Linux resource, process and port details, with confirmation before terminating a process.
-- Chinese and English, light/dark themes, system appearance, fonts, workspace restoration and updates that download, verify and install after confirmation.
+- Chinese and English, light and dark themes, system appearance, fonts, workspace restoration and updates that download, verify and install after confirmation.
 
-See [features and scope](docs/features.md) and the [user guide](docs/user-guide.md) for all entry points and limits. SSH uses password authentication; legacy RSA host-key compatibility is configured, with real legacy-server connections still awaiting validation. Directory uploads, automatic transfer resumption and editor-draft recovery after restart are not available.
+See [features and scope](docs/features.md) and the [user guide](docs/user-guide.md) for all entry points and limits. SSH uses password authentication only. Legacy RSA host key support is configured but has not been verified against a legacy server. Directory uploads, automatic transfer resumption and editor draft recovery after restart are not available.
 
 ## Get Started
 
-The first launch opens a local Shell; use the plus button for another local tab. Open Connections to add an SSH profile, and verify its host fingerprint through a trusted channel before connecting.
+The first launch opens a local shell. Use the terminal button for another local tab, or the server icon to open Hosts and add an SSH profile. Verify the host fingerprint through a trusted channel on first connection and whenever it changes. Each SSH tab has its own terminal, file panel below and system overview on the right. Focus mode temporarily hides these panels or enlarges the active pane in a split local tab.
 
-Profiles support five-column CSV import/export: `name,host,port,username,password`. Exported passwords are plaintext, so treat the CSV as sensitive. On restart, local tabs start new Shells, SSH requires manual reconnection, and editor drafts are not retained. See the [user guide](docs/user-guide.md).
+Use `Cmd+K` (`Ctrl+Shift+K` on Windows) to switch sessions or connect once with `user@host:port`. The SSH input lock leaves file operations available. The host library can preview and import connection details from a manually selected trial `hosts.sqlite3` without passwords or trust records.
+
+Profiles support five-column CSV import/export: `name,host,port,username,password`. **Exported passwords are plaintext. Treat the CSV as sensitive.** On restart, local tabs start new shells, SSH requires manual reconnection, and editor drafts are not retained. See the [user guide](docs/user-guide.md).
 
 ## Screenshots
 
-These five full native macOS window captures show the Folded Summit logo and all use the dark theme. They use isolated data and a real loopback SSH/SFTP server; ports, temporary paths and files belong to the test environment, with no production credentials. The window is 1280×800 and the images retain 2× Retina resolution. See the [acceptance record](docs/acceptance.md#readme-原生截图) for the captured build and scope.
+These five **native macOS window captures show an earlier interface**, with the Folded Summit logo and the dark theme of that build, rather than the current wings logo and colors. They use isolated data and a real loopback SSH/SFTP server. Ports, temporary paths and files belong to the test environment, with no production credentials. The window is 1280×800 and the images retain 2× Retina resolution. See the [acceptance record](docs/acceptance.md#readme-原生截图) for the captured build and scope.
 
 ![Local terminal: dark theme and mixed split panes](assets/screenshots/local-workspace.png)
 

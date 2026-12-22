@@ -1,6 +1,6 @@
 //! Settings use the same aligned rows and real platform defaults as the workbench.
 use super::*;
-use gpui_component::menu::PopupMenuItem;
+use gpui_component::{Icon, IconName, menu::PopupMenuItem};
 
 pub(super) const SWITCH_KEYS: [&str; 4] = [
     "follow_system_theme",
@@ -186,19 +186,31 @@ impl Workbench {
 
     pub(super) fn render_settings(&self, cx: &mut Context<Self>) -> Div {
         let p = theme::Palette::new(self.prefs.effective_theme());
-        let section = |key, separated| {
+        let section = |key, icon: IconName, separated| {
             div()
+                .flex()
+                .items_center()
+                .gap(px(theme::SPACE_CONTROL))
                 .font_weight(FontWeight::SEMIBOLD)
-                .pt(px(theme::SPACE_CONTROL))
-                .when(separated, |title| title.border_t_1().border_color(p.border))
+                .when(separated, |title| {
+                    title
+                        .border_t_1()
+                        .border_color(p.border)
+                        .pt(px(theme::SPACE_PANEL))
+                })
+                .child(
+                    Icon::new(icon)
+                        .size(px(self.prefs.ui_size + 2.))
+                        .text_color(p.accent),
+                )
                 .child(self.t(key))
         };
         let languages = div().flex().gap(px(theme::SPACE_SMALL)).children(
             [(Language::Zh, "中文"), (Language::En, "English")].map(|(language, label)| {
                 let selected = self.prefs.language == language;
                 self.button(label, label)
+                    .ghost()
                     .selected(selected)
-                    .when(selected, |button| button.primary())
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.prefs.language = language;
                         this.apply_preferences(w, cx);
@@ -209,8 +221,13 @@ impl Workbench {
             [(Theme::Day, "day"), (Theme::Night, "night")].map(|(theme, label)| {
                 let selected = self.prefs.effective_theme() == theme;
                 self.button(label, self.t(label))
+                    .icon(if theme == Theme::Day {
+                        IconName::Sun
+                    } else {
+                        IconName::Moon
+                    })
+                    .ghost()
                     .selected(selected)
-                    .when(selected, |button| button.primary())
                     .on_click(cx.listener(move |this, _, w, cx| this.select_theme(theme, w, cx)))
             }),
         );
@@ -262,16 +279,33 @@ impl Workbench {
             .flex()
             .flex_col()
             .gap(px(theme::SPACE_PANEL))
-            .child(section("appearance", false))
+            .child(section("appearance", IconName::Palette, false))
             .child(self.setting_row("theme", themes))
             .child(self.setting_toggle("follow_system_theme", self.prefs.follow_system_theme, cx))
             .child(self.setting_row("language", languages))
             .child(self.font_settings(false, cx))
-            .child(section("terminal", true))
+            .child(section("terminal", IconName::SquareTerminal, true))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(theme::SPACE_PANEL))
+                    .rounded(px(theme::SPACE_SMALL))
+                    .border_1()
+                    .border_color(p.border)
+                    .px(px(theme::SPACE_PANEL))
+                    .py(px(theme::SPACE_CONTROL))
+                    .bg(p.terminal)
+                    .font_family(self.prefs.terminal_font.clone())
+                    .text_size(px(self.prefs.terminal_size))
+                    .child(div().text_color(p.accent).child(self.t("terminal_preview")))
+                    .child(self.t("terminal_glyphs")),
+            )
             .child(self.font_settings(true, cx))
             .child(self.setting_row("local_shell", shell))
             .child(self.setting_toggle("mouse_reporting", self.prefs.mouse_reporting, cx))
-            .child(section("connection_security", true))
+            .child(section("connection_security", IconName::Globe, true))
             .child(self.setting_toggle(
                 "open_files_on_connect",
                 self.prefs.open_files_on_connect,

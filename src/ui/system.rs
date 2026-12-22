@@ -478,13 +478,17 @@ impl Workbench {
             move |bounds, _, window, _| {
                 let width = f32::from(bounds.size.width).max(1.);
                 let height = f32::from(bounds.size.height).max(1.);
-                for fraction in [0., 0.5, 1.] {
-                    let mut grid = PathBuilder::stroke(px(1.));
-                    grid.move_to(bounds.origin + point(px(0.), px(fraction * (height - 1.))));
-                    grid.line_to(bounds.origin + point(px(width), px(fraction * (height - 1.))));
-                    if let Ok(path) = grid.build() {
-                        window.paint_path(path, border);
-                    }
+                // The two vertical guides divide the three-minute window into minutes.
+                let mut grid = PathBuilder::stroke(px(1.)).dash_array(&[px(3.), px(3.)]);
+                for fraction in [1. / 3., 2. / 3.] {
+                    let x = px(fraction * width);
+                    grid.move_to(bounds.origin + point(x, px(0.)));
+                    grid.line_to(bounds.origin + point(x, px(height)));
+                }
+                grid.move_to(bounds.origin + point(px(0.), px(height / 2.)));
+                grid.line_to(bounds.origin + point(px(width), px(height / 2.)));
+                if let Ok(path) = grid.build() {
+                    window.paint_path(path, border);
                 }
                 for (series_index, (segments, color)) in series.iter().enumerate() {
                     for segment in segments {
@@ -504,7 +508,7 @@ impl Workbench {
                             );
                             area.close();
                             if let Ok(path) = area.build() {
-                                window.paint_path(path, color.opacity(0.09));
+                                window.paint_path(path, color.opacity(0.12));
                             }
                         }
                         let mut line = if series_index == 1 {
@@ -521,23 +525,22 @@ impl Workbench {
                                 line.line_to(point);
                             }
                         }
-                        if segment.len() == 1 {
-                            // An isolated sample is centred on the same mapped point the
-                            // line would use, and kept inside the plot at either edge.
-                            let (x, y) = segment[0];
-                            let (x, y) = plot_point(x, y, maximum, width, height);
-                            let x = (x - 1.5).clamp(0., (width - 3.).max(0.));
-                            let y = (y - 1.5).clamp(0., (height - 3.).max(0.));
-                            window.paint_quad(fill(
-                                Bounds::new(
-                                    bounds.origin + point(px(x), px(y)),
-                                    size(px(3.), px(3.)),
-                                ),
-                                *color,
-                            ));
-                        }
                         if let Ok(path) = line.build() {
                             window.paint_path(path, *color);
+                        }
+                        // Mark the live edge only if a real reading reaches it. An
+                        // interrupted series must not look like it is still current.
+                        if let Some(&(x, y)) = segment.last()
+                            && (segment.len() == 1 || x >= 1.)
+                        {
+                            let (x, y) = plot_point(x, y, maximum, width, height);
+                            let x = (x - 2.).clamp(0., (width - 4.).max(0.));
+                            let y = (y - 2.).clamp(0., (height - 4.).max(0.));
+                            let dot = Bounds::new(
+                                bounds.origin + point(px(x), px(y)),
+                                size(px(4.), px(4.)),
+                            );
+                            window.paint_quad(fill(dot, *color).corner_radii(px(2.)));
                         }
                     }
                 }
@@ -576,26 +579,59 @@ impl Workbench {
         });
         card.into_any_element()
     }
-    /// Stack resource sections at their content height without stretching short bars into cards.
-    fn overview_card(&self) -> gpui::Div {
-        // Modules are flush full-width sections on the panel's uniform background;
-        // hairline dividers separate them.
-        div()
+    /// A full-width section is a single action; its label and values share the hit target.
+    fn overview_card(&self, id: impl Into<ElementId>, width: f32, focused: bool) -> Stateful<Div> {
+        let p = theme::Palette::new(self.prefs.effective_theme());
+        controls::Button::selectable_row(id, p, focused)
             .flex()
             .flex_col()
             .flex_shrink_0()
             .min_w_0()
-            .w_full()
-            .gap(px(theme::SPACE_SMALL))
-            .p(px(theme::SPACE_CONTROL))
+            .w(px(width))
+            .gap(px(theme::SPACE_CONTROL))
+            .px(px(theme::SPACE_PANEL))
+            .py(px(theme::SPACE_CONTROL))
+            .line_height(relative(1.4))
     }
-    /// Place the name, capacity and percentage immediately above a track with equal left/right insets.
+
+    /// Show where a click goes even before hover, without nesting another button.
+    fn overview_heading(&self, label: &str, action: &str) -> Div {
+        let p = theme::Palette::new(self.prefs.effective_theme());
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(theme::SPACE_SMALL))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(label.to_owned()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(theme::SPACE_SMALL))
+                    .text_color(p.accent)
+                    .child(self.t(action))
+                    .child(
+                        gpui_component::Icon::new(IconName::ChevronRight)
+                            .size(px(self.prefs.ui_size))
+                            .text_color(p.accent),
+                    ),
+            )
+    }
+
+    /// Align readings at the right edge, reserving their full width before wrapping
+    /// capacities. Swap and the CPU dialog have no separate navigation heading.
     fn resource_meter(
         &self,
         label: &str,
         percent: Option<f64>,
         detail: Option<String>,
-        action: bool,
+        action: Option<&str>,
         width: f32,
     ) -> AnyElement {
         let p = theme::Palette::new(self.prefs.effective_theme());
@@ -603,24 +639,22 @@ impl Workbench {
         let value = percent
             .map(|value| format!("{value:.1}%"))
             .unwrap_or_else(|| "—".into());
-        // Give long capacities the full row at large fonts instead of wrapping inside the name column.
-        let capacity_below = detail
-            .as_ref()
-            .is_some_and(|text| text.contains('/') && width < self.prefs.ui_size * 17.);
-        let inline_detail = if capacity_below { None } else { detail.clone() };
         div()
             .flex()
             .flex_col()
             .flex_shrink_0()
             .w(px(width))
             .min_w_0()
-            .line_height(relative(1.5))
-            .gap(px(theme::SPACE_CONTROL))
+            .line_height(relative(1.4))
+            .gap(px(theme::SPACE_SMALL))
+            .when_some(action, |meter, key| {
+                meter.child(self.overview_heading(label, key))
+            })
             .child(
                 div()
                     .flex()
                     .w(px(width))
-                    .items_start()
+                    .items_baseline()
                     .gap(px(theme::SPACE_CONTROL))
                     .child(
                         div()
@@ -629,15 +663,18 @@ impl Workbench {
                             .flex()
                             .flex_wrap()
                             .items_baseline()
-                            .gap(px(theme::SPACE_CONTROL))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(label.to_owned()),
-                            )
-                            .when_some(inline_detail, |identity, detail| {
-                                identity.child(
+                            .gap_x(px(theme::SPACE_CONTROL))
+                            .gap_y(px(theme::SPACE_SMALL))
+                            .when(action.is_none(), |row| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(label.to_owned()),
+                                )
+                            })
+                            .when_some(detail, |row, detail| {
+                                row.child(
                                     div()
                                         .min_w_0()
                                         .whitespace_normal()
@@ -648,34 +685,17 @@ impl Workbench {
                     )
                     .child(
                         div()
-                            .flex()
                             .flex_shrink_0()
-                            .items_center()
-                            .gap(px(theme::SPACE_CONTROL))
-                            .child(value)
-                            .when(action, |reading| {
-                                reading.child(
-                                    gpui_component::Icon::new(IconName::ChevronRight)
-                                        .size(px(self.prefs.ui_size))
-                                        .text_color(p.muted),
-                                )
-                            }),
+                            .text_size(px(self.prefs.ui_size + 2.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if percent.is_some() { p.text } else { p.muted })
+                            .child(value),
                     ),
             )
-            .when(capacity_below, |meter| {
-                meter.child(
-                    div()
-                        .w(px(width))
-                        .min_w_0()
-                        .whitespace_normal()
-                        .text_color(p.muted)
-                        .child(detail.unwrap_or_default()),
-                )
-            })
             .child(
                 div()
                     .w(px(width))
-                    .h(px(10.))
+                    .h(px(8.))
                     .flex_shrink_0()
                     .rounded(px(3.))
                     .bg(p.border)
@@ -748,11 +768,10 @@ impl Workbench {
         kind: ResourceKind,
         label: &str,
         percent: Option<f64>,
-        detail: String,
+        detail: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let p = theme::Palette::new(self.prefs.effective_theme());
         let Some(pane) = self.pane(owner) else {
             return div().into_any_element();
         };
@@ -761,23 +780,13 @@ impl Workbench {
         // Give GPUI a definite width before it measures the nested percentage track and wrapped labels.
         let available = self.tool_width(window);
         let card = self
-            .overview_card()
-            .w(px(available))
-            .id(SharedString::from(format!(
-                "resource-{}-{}",
-                kind.key(),
-                owner.session
-            )))
+            .overview_card(
+                SharedString::from(format!("resource-{}-{}", kind.key(), owner.session)),
+                available,
+                focus.is_focused(window),
+            )
             .track_focus(&focus)
             .key_context("MantaSHResource")
-            .cursor_pointer()
-            .px(px(theme::SPACE_PANEL))
-            .py(px(theme::SPACE_CONTROL))
-            .hover(|row| row.bg(p.background).border_color(p.muted.opacity(0.45)))
-            .active(|row| row.bg(p.selected))
-            .when(focus.is_focused(window), |row| {
-                row.border_color(p.accent).bg(p.selected)
-            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
@@ -801,8 +810,8 @@ impl Workbench {
             .child(self.resource_meter(
                 label,
                 percent,
-                Some(detail),
-                true,
+                detail,
+                Some("details"),
                 available - 2. * theme::SPACE_PANEL,
             ));
         self.measure_overview_card(kind.key(), card, cx)
@@ -955,7 +964,7 @@ impl Workbench {
                         "CPU",
                         cpus.first().and_then(|cpu| cpu.percent),
                         None,
-                        false,
+                        None,
                         meter_width,
                     )))
                     .child(
@@ -1009,8 +1018,32 @@ impl Workbench {
         }
         body.into_any_element()
     }
-    /// Keep physical memory and Swap in one non-interactive overview section.
-    /// The merged memory/swap card opens the processes dialog on click.
+    /// Revalidate the visible session before opening a tool from its latest overview.
+    fn overview_tool_card(
+        &self,
+        name: &'static str,
+        owner: Owner,
+        page: SystemPage,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        self.overview_card(
+            SharedString::from(format!("{name}-card-{}", owner.session)),
+            width,
+            false,
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            if this.active_owner() == Some(owner)
+                && this.active_tool() == Some(Tool::System)
+                && this.pane(owner).is_some_and(|pane| pane.monitor.is_some())
+            {
+                this.show_modal(Modal::SystemTools { owner, page }, window, cx);
+            }
+        }))
+    }
+
+    /// One Processes destination covers both physical memory and Swap.
     fn memory_card(
         &self,
         owner: Owner,
@@ -1018,92 +1051,85 @@ impl Workbench {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let p = theme::Palette::new(self.prefs.effective_theme());
         let width = self.tool_width(window);
         let inner = width - 2. * theme::SPACE_PANEL;
-        let mut card = self
-            .overview_card()
-            .w(px(width))
-            .id(SharedString::from(format!("memory-card-{}", owner.session)))
-            .cursor_pointer()
-            .px(px(theme::SPACE_PANEL))
-            .py(px(theme::SPACE_CONTROL))
-            .gap(px(theme::SPACE_CONTROL))
-            .hover(|row| row.bg(p.background).border_color(p.muted.opacity(0.45)))
-            .active(|row| row.bg(p.selected))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.show_modal(
-                    Modal::SystemTools {
-                        owner,
-                        page: SystemPage::Processes,
-                    },
-                    window,
-                    cx,
-                );
-                cx.stop_propagation();
-            }));
-        if let Some(memory) = &sample.memory {
-            let used = memory.total.saturating_sub(memory.available);
-            let swap_used = memory.swap_total.saturating_sub(memory.swap_free);
-            card = card
-                .child(self.resource_meter(
-                    self.t("memory"),
-                    (memory.total > 0).then(|| 100. * used as f64 / memory.total as f64),
-                    Some(self.capacity_summary(used, memory.total)),
-                    true,
-                    inner,
-                ))
-                .child(
-                    div()
-                        .pt(px(theme::SPACE_CONTROL))
-                        .border_t_1()
-                        .border_color(p.border)
-                        .child(
-                            self.resource_meter(
-                                self.t("swap_label"),
-                                (memory.swap_total > 0)
-                                    .then(|| 100. * swap_used as f64 / memory.swap_total as f64),
-                                Some(if memory.swap_total > 0 {
-                                    self.capacity_summary(swap_used, memory.swap_total)
-                                } else {
-                                    self.t("swap_disabled").into()
-                                }),
-                                true,
-                                inner,
-                            ),
-                        ),
-                );
-        } else {
-            card = card
-                .child(self.resource_meter(self.t("memory"), None, None, true, inner))
-                .child(self.resource_meter(self.t("swap_label"), None, None, true, inner));
-        }
+        let memory = sample
+            .memory
+            .as_ref()
+            .map(|memory| (memory.total.saturating_sub(memory.available), memory.total));
+        let swap = sample.memory.as_ref().map(|memory| {
+            (
+                memory.swap_total.saturating_sub(memory.swap_free),
+                memory.swap_total,
+            )
+        });
+        let usage =
+            |(used, total): (u64, u64)| (total > 0).then(|| 100. * used as f64 / total as f64);
+        let card = self
+            .overview_tool_card("memory", owner, SystemPage::Processes, width, cx)
+            .child(self.resource_meter(
+                self.t("memory"),
+                memory.and_then(usage),
+                memory.map(|(used, total)| self.capacity_summary(used, total)),
+                Some("processes"),
+                inner,
+            ))
+            .child(self.resource_meter(
+                self.t("swap_label"),
+                swap.and_then(usage),
+                swap.map(|(used, total)| {
+                    if total > 0 {
+                        self.capacity_summary(used, total)
+                    } else {
+                        self.t("swap_disabled").into()
+                    }
+                }),
+                None,
+                inner,
+            ));
         self.measure_overview_card("memory", card, cx)
     }
-    /// Pair each direction label with its current rate, keeping units readable at the user's font size.
-    fn network_speed(
-        &self,
-        key: &str,
-        value: Option<f64>,
-        color: Hsla,
-        icon: IconName,
-    ) -> AnyElement {
+
+    /// Tabular figures keep columns still as live values change in supported UI fonts.
+    fn overview_text(&self) -> TextStyle {
+        TextStyle {
+            font_family: self.prefs.ui_font.clone().into(),
+            font_features: FontFeatures(vec![("tnum".into(), 1)].into()),
+            ..TextStyle::default()
+        }
+    }
+
+    /// Match the plot's solid and dashed strokes as well as its two colors.
+    fn network_speed(&self, sent: bool, value: Option<f64>) -> Div {
+        let p = theme::Palette::new(self.prefs.effective_theme());
+        let line = div().flex_shrink_0().w(px(theme::SPACE_SECTION)).h(px(2.));
+        let (key, line) = if sent {
+            (
+                "network_sent",
+                line.flex()
+                    .gap(px(theme::SPACE_SMALL))
+                    .children((0..2).map(|_| div().flex_1().h_full().bg(p.network_sent))),
+            )
+        } else {
+            ("network_received", line.bg(p.network_received))
+        };
         div()
             .flex()
             .flex_col()
             .min_w_0()
             .gap(px(theme::SPACE_SMALL))
-            .text_color(color)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(theme::SPACE_SMALL))
-                    .child(gpui_component::Icon::new(icon).size(px(self.prefs.ui_size)))
+                    .text_color(p.muted)
+                    .child(line)
                     .child(self.t(key)),
             )
             .child(
                 div()
+                    .min_w_0()
                     .text_size(px(self.prefs.ui_size + 2.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .whitespace_normal()
@@ -1113,10 +1139,85 @@ impl Workbench {
                             .unwrap_or_else(|| "—".into()),
                     ),
             )
-            .into_any_element()
     }
-    /// Separate current speeds, their shared trend, and per-interface cumulative traffic.
-    /// The network card opens the ports dialog on click.
+
+    /// Measure the formatted totals in the actual UI font. Keep the two columns
+    /// together if an interface name needs a line of its own, then wrap the
+    /// totals independently only if even the pair exceeds the panel width.
+    fn network_traffic(&self, sample: &Sample, width: f32, window: &Window) -> Div {
+        let p = theme::Palette::new(self.prefs.effective_theme());
+        let style = self.overview_text();
+        let measure = |value: &str| {
+            let run = style.to_run(value.len());
+            let line = window.text_system().shape_line(
+                value.to_owned().into(),
+                px(self.prefs.ui_size),
+                &[run],
+                None,
+            );
+            f32::from(line.width).ceil() + theme::SPACE_SMALL
+        };
+        let mut received_width = 0f32;
+        let mut sent_width = 0f32;
+        let rows: Vec<_> = sample
+            .network
+            .iter()
+            .map(|network| {
+                let received = format!("↓ {}", bytes(network.received));
+                let sent = format!("↑ {}", bytes(network.sent));
+                received_width = received_width.max(measure(&received));
+                sent_width = sent_width.max(measure(&sent));
+                (network.name.clone(), received, sent)
+            })
+            .collect();
+        let pair_width = (received_width + theme::SPACE_CONTROL + sent_width).min(width);
+        let amount = |value: String, column: f32| {
+            div()
+                .flex_none()
+                .w(px(column.min(width)))
+                .text_right()
+                .whitespace_normal()
+                .child(value)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(theme::SPACE_SMALL))
+            .pt(px(theme::SPACE_CONTROL))
+            .border_t_1()
+            .border_color(p.border)
+            .child(div().text_color(p.muted).child(self.t("cumulative")))
+            .children(rows.into_iter().map(|(name, received, sent)| {
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .w(px(width))
+                    .justify_end()
+                    .gap_x(px(theme::SPACE_CONTROL))
+                    .child(
+                        div()
+                            .flex_grow()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_color(p.muted)
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .flex_none()
+                            .w(px(pair_width))
+                            .justify_end()
+                            .gap_x(px(theme::SPACE_CONTROL))
+                            .child(amount(received, received_width))
+                            .child(amount(sent, sent_width)),
+                    )
+            }))
+    }
+
+    /// Keep speed, time window and scale outside the measured plot. The whole
+    /// network section opens Ports, including when two samples are not yet available.
     fn network_card(
         &self,
         pane: &Pane,
@@ -1125,174 +1226,78 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = theme::Palette::new(self.prefs.effective_theme());
-        let owner = pane.owner;
         let history = &pane.monitor_history;
         let latest = history.points.back();
         let rx = history.series(|point| point.received);
         let tx = history.series(|point| point.sent);
-        let maximum = rx
+        let peak = rx
             .iter()
             .chain(&tx)
             .flatten()
             .map(|(_, value)| *value)
-            .fold(1024., f32::max);
+            .fold(0., f32::max);
+        let maximum = network_ceiling(peak);
         let empty = rx.is_empty() && tx.is_empty();
-        // Keep the two traffic columns aligned across every interface while
-        // letting each column grow only to the widest value it must display.
-        // GPUI's grid helper only creates equal `1fr` tracks, so the rows use
-        // measured flex children instead of imposing three equal widths.
-        let traffic_rows: Vec<_> = sample
-            .network
-            .iter()
-            .map(|network| {
-                (
-                    network.name.clone(),
-                    format!("↓ {}", bytes(network.received)),
-                    format!("↑ {}", bytes(network.sent)),
-                )
-            })
-            .collect();
-        let received_width = traffic_rows
-            .iter()
-            .map(|(_, received, _)| super::tools::estimate_text_width(received, self.prefs.ui_size))
-            .fold(0., f32::max);
-        let sent_width = traffic_rows
-            .iter()
-            .map(|(_, _, sent)| super::tools::estimate_text_width(sent, self.prefs.ui_size))
-            .fold(0., f32::max);
+        let unavailable = pane.monitor_error.is_some() || sample.errors.contains_key("network");
         let width = self.tool_width(window);
+        let inner = width - 2. * theme::SPACE_PANEL;
         let card = self
-            .overview_card()
-            .w(px(width))
-            .id(SharedString::from(format!(
-                "network-card-{}",
-                owner.session
-            )))
-            .cursor_pointer()
-            .px(px(theme::SPACE_PANEL))
-            .py(px(theme::SPACE_CONTROL))
-            .gap(px(theme::SPACE_CONTROL))
-            .line_height(relative(1.5))
-            .hover(|row| row.bg(p.background).border_color(p.muted.opacity(0.45)))
-            .active(|row| row.bg(p.selected))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.show_modal(
-                    Modal::SystemTools {
-                        owner,
-                        page: SystemPage::Ports,
-                    },
-                    window,
-                    cx,
-                );
-                cx.stop_propagation();
-            }))
+            .overview_tool_card("network", pane.owner, SystemPage::Ports, width, cx)
+            .child(self.overview_heading(self.t("network"), "ports"))
             .child(
                 div()
                     .grid()
                     .grid_cols(2)
-                    .w_full()
-                    .gap(px(theme::SPACE_CONTROL))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.t("network")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(theme::SPACE_CONTROL))
-                            .text_color(p.muted)
-                            .child(self.t("recent_three_minutes"))
-                            .child(
-                                gpui_component::Icon::new(IconName::ChevronRight)
-                                    .size(px(self.prefs.ui_size))
-                                    .text_color(p.muted),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .grid()
-                    .grid_cols(2)
-                    .w_full()
+                    .w(px(inner))
                     .gap(px(theme::SPACE_PANEL))
-                    .child(self.network_speed(
-                        "network_received",
-                        latest.and_then(|point| point.received),
-                        p.accent,
-                        IconName::ArrowDown,
-                    ))
-                    .child(self.network_speed(
-                        "network_sent",
-                        latest.and_then(|point| point.sent),
-                        p.network_sent,
-                        IconName::ArrowUp,
-                    )),
+                    .child(self.network_speed(false, latest.and_then(|point| point.received)))
+                    .child(self.network_speed(true, latest.and_then(|point| point.sent))),
             )
             .child(
-                div().flex().flex_col().gap(px(theme::SPACE_SMALL)).child(
-                    div()
-                        .id(("network-trend", pane.owner.session.as_u128() as u64))
-                        .relative()
-                        .w_full()
-                        .h(px(56.))
-                        .flex_shrink_0()
-                        .child(self.trend_chart(
-                            vec![(rx, p.accent), (tx, p.network_sent)],
-                            maximum,
-                            cx,
-                        ))
-                        .when(empty, |chart| {
-                            chart.child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_color(p.muted)
-                                    .child(self.t("sampling")),
-                            )
-                        }),
-                ),
+                div()
+                    .id(("network-trend", pane.owner.session.as_u128() as u64))
+                    .relative()
+                    .w(px(inner))
+                    .h(px(56.))
+                    .flex_shrink_0()
+                    .bg(p.subtle)
+                    .child(self.trend_chart(
+                        vec![(rx, p.network_received), (tx, p.network_sent)],
+                        maximum,
+                        cx,
+                    ))
+                    .when(empty, |chart| {
+                        chart.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(p.muted)
+                                .child(self.t(if unavailable {
+                                    "unavailable"
+                                } else {
+                                    "sampling"
+                                })),
+                        )
+                    }),
             )
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(theme::SPACE_CONTROL))
-                    .pt(px(theme::SPACE_CONTROL))
-                    .border_t_1()
-                    .border_color(p.border)
-                    .children(traffic_rows.into_iter().map(|(name, received, sent)| {
-                        div()
-                            .flex()
-                            .w_full()
-                            .min_w_0()
-                            .items_start()
-                            .gap(px(theme::SPACE_CONTROL))
-                            .text_color(p.muted)
-                            .child(div().flex_1().min_w_0().whitespace_normal().child(name))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(px(received_width))
-                                    .text_right()
-                                    .whitespace_nowrap()
-                                    .child(received),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(px(sent_width))
-                                    .text_right()
-                                    .whitespace_nowrap()
-                                    .child(sent),
-                            )
-                    })),
-            );
+                    .flex_wrap()
+                    .justify_between()
+                    .gap_x(px(theme::SPACE_CONTROL))
+                    .text_color(p.muted)
+                    .child(self.t("recent_three_minutes"))
+                    .when(!empty, |row| {
+                        row.child(format!("0–{}/s", bytes(maximum as u64)))
+                    }),
+            )
+            .when(!sample.network.is_empty(), |card| {
+                card.child(self.network_traffic(sample, inner, window))
+            });
         self.measure_overview_card("network", card, cx)
     }
     /// Percentages describe current CPU, memory and disk use; only network retains a time-series plot.
@@ -1304,59 +1309,44 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = theme::Palette::new(self.prefs.effective_theme());
-        let disk_percent = sample
+        let cores = sample.cpu.iter().filter(|cpu| cpu.name != "cpu").count();
+        let disk = sample
             .disks
             .iter()
             .find(|disk| disk.mount == "/")
-            .or(sample.disks.first())
+            .or(sample.disks.first());
+        let disk_percent = disk
             .filter(|disk| disk.total > 0)
             .map(|disk| 100. * disk.used as f64 / disk.total as f64);
-        // A solid hairline so sections read clearly on the surface background.
-        // Use the border mechanism like every other separator in this panel: a
-        // percentage-width background div collapses to zero width inside the
-        // panel's measured chain and paints nothing (verified pixel-level),
-        // while border_t on a stretched child reliably draws the full width.
-        // flex_shrink_0 keeps the 1px from collapsing when the overview is
-        // taller than the panel viewport.
+        // A non-shrinking border stays full width even in a scrolling panel.
         let divider = || div().flex_shrink_0().border_t_1().border_color(p.border);
         div()
             .flex()
             .flex_col()
             .w_full()
             .min_w_0()
+            .font(self.overview_text().font())
             .child(self.percentage_card(
                 pane.owner,
                 ResourceKind::Cpu,
-                "CPU",
+                self.t("cpu"),
                 sample.cpu.first().and_then(|cpu| cpu.percent),
-                format!(
-                    "{} {}",
-                    sample.cpu.iter().filter(|cpu| cpu.name != "cpu").count(),
-                    self.t("cores_unit")
-                ),
+                (cores > 0).then(|| format!("{cores} {}", self.t("cores_unit"))),
                 window,
                 cx,
             ))
             .child(divider())
             .child(self.memory_card(pane.owner, sample, window, cx))
             .child(divider())
-            .child(
-                self.percentage_card(
-                    pane.owner,
-                    ResourceKind::Disk,
-                    self.t("disk"),
-                    disk_percent,
-                    sample
-                        .disks
-                        .iter()
-                        .find(|disk| disk.mount == "/")
-                        .or(sample.disks.first())
-                        .map(|disk| self.capacity_summary(disk.used, disk.total))
-                        .unwrap_or_else(|| "—".into()),
-                    window,
-                    cx,
-                ),
-            )
+            .child(self.percentage_card(
+                pane.owner,
+                ResourceKind::Disk,
+                self.t("disk"),
+                disk_percent,
+                disk.map(|disk| self.capacity_summary(disk.used, disk.total)),
+                window,
+                cx,
+            ))
             .child(divider())
             .child(self.network_card(pane, sample, window, cx))
             .into_any_element()
@@ -1369,7 +1359,7 @@ impl Workbench {
             return div().into_any_element();
         };
         let owner = pane.owner;
-        let body = div().flex().flex_col().flex_1().min_h_0();
+        let body = div().flex().flex_col().flex_1().min_h_0().bg(p.surface);
         let Some(sample) = &pane.monitor else {
             return body.into_any_element();
         };
@@ -1377,7 +1367,8 @@ impl Workbench {
         if let Some(error) = &pane.monitor_error {
             rows.push(
                 div()
-                    .py_2()
+                    .px(px(theme::SPACE_PANEL))
+                    .py(px(theme::SPACE_CONTROL))
                     .text_color(p.error)
                     .whitespace_normal()
                     .child(error.clone())
@@ -1388,7 +1379,8 @@ impl Workbench {
             if key == "system" || (key != "ports" && key != "processes") {
                 rows.push(
                     div()
-                        .py_2()
+                        .px(px(theme::SPACE_PANEL))
+                        .py(px(theme::SPACE_CONTROL))
                         .text_color(p.error)
                         .whitespace_normal()
                         .child(format!("{}: {error}", self.t("unavailable")))
@@ -2058,6 +2050,20 @@ impl Workbench {
     }
 }
 
+/// Use stable, round byte-rate ticks for the shared RX/TX scale. Even a slow
+/// connection can show a trend instead of being flattened against a 1 KB/s floor.
+fn network_ceiling(peak: f32) -> f32 {
+    if !peak.is_finite() || peak <= 1. {
+        return 1.;
+    }
+    let unit = 10f32.powi(peak.log10().floor() as i32);
+    [1., 2., 5., 10.]
+        .into_iter()
+        .map(|tick| tick * unit)
+        .find(|tick| tick.is_finite() && *tick >= peak)
+        .unwrap_or(peak)
+}
+
 /// Map a trend sample (`x` as window fraction, `y` in data units) into plot pixels.
 ///
 /// Lines, the receive fill and isolated-sample dots share this mapping so a
@@ -2072,7 +2078,17 @@ fn plot_point(x: f32, y: f32, maximum: f32, width: f32, height: f32) -> (f32, f3
 
 #[cfg(test)]
 mod tests {
-    use super::plot_point;
+    use super::{network_ceiling, plot_point};
+
+    #[test]
+    fn network_scale_fits_low_rates_and_stays_stable_between_ticks() {
+        assert_eq!(network_ceiling(0.), 1.);
+        assert_eq!(network_ceiling(3.), 5.);
+        assert_eq!(network_ceiling(25.), 50.);
+        assert_eq!(network_ceiling(123_456.), 200_000.);
+        assert_eq!(network_ceiling(200_000.), 200_000.);
+        assert_eq!(network_ceiling(200_001.), 500_000.);
+    }
 
     #[test]
     fn trend_points_stay_inside_the_plot_at_true_height() {

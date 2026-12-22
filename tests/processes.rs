@@ -271,3 +271,57 @@ fn local_titles_do_not_guess_raw_input_or_include_arguments() {
         "vim · api-service"
     );
 }
+
+#[test]
+fn tab_labels_are_directory_and_program_only_across_platforms() {
+    use mantash::{encoding::Encoding, model::SessionSpec, titles};
+    let spec = SessionSpec::Local {
+        shell: r"C:\Program Files\PowerShell\7\pwsh.exe".into(),
+        directory: String::new(),
+        encoding: Encoding::Utf8,
+    };
+    let label = |cwd: &str, program: Option<&str>| titles::session_label(&spec, cwd, program);
+    assert_eq!(label("/Users/demo", None), "demo");
+    assert_eq!(label("/Users/demo/project", Some("vim")), "vim · project");
+    assert_eq!(label(r"C:\Users\用户\构建 项目\", None), "构建 项目");
+    assert_eq!(label(r"C:\", None), r"C:\");
+    assert_eq!(label("D:/src/site/", Some("cargo")), "cargo · site");
+    assert_eq!(label(r"\\server\share\app", None), "app");
+    assert_eq!(label("", None), "pwsh.exe");
+    assert_eq!(
+        titles::reported_program(r"C:\bin\test.exe --private x").as_deref(),
+        Some("test.exe")
+    );
+}
+
+#[test]
+fn ssh_tab_ignores_local_dynamic_metadata_and_keeps_ipv6_ports() {
+    use mantash::{
+        encoding::Encoding,
+        model::{Id, Profile, SessionSpec},
+        titles,
+    };
+    let mut p = Profile {
+        id: Id::new_v4(),
+        name: "网关".into(),
+        host: "::1".into(),
+        port: 2222,
+        username: "admin".into(),
+    };
+    let label = |profile: Profile| {
+        titles::session_label(
+            &SessionSpec::Ssh {
+                profile,
+                encoding: Encoding::Utf8,
+            },
+            "/srv/secret",
+            Some("shell"),
+        )
+    };
+    assert_eq!(label(p.clone()), "网关");
+    p.name.clear();
+    assert_eq!(label(p.clone()), "[::1]:2222");
+    p.port = 22;
+    p.host = "example.test".into();
+    assert_eq!(label(p), "example.test");
+}

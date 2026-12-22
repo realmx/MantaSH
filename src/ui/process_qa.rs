@@ -90,13 +90,7 @@ impl Workbench {
                 cx,
             );
             let owner = pane.owner;
-            self.tabs.push(Tab {
-                id: Id::new_v4(),
-                layout: PaneLayout::single(owner.session),
-                panes: vec![pane],
-                active: 0,
-                scroll: ScrollHandle::new(),
-            });
+            self.tabs.push(Tab::single(pane));
             if let Some(qa) = &mut self.qa {
                 qa.process_fixture_owner = Some(owner);
             }

@@ -407,6 +407,10 @@ class ReleasePackageTests(unittest.TestCase):
             info = json.loads((app / "Contents/Resources/build-info.json").read_text())
             self.assertEqual(info["version"], "1.2.3")
             self.assertIn("not Developer ID signed or Apple notarized", info["signing"])
+            self.assertEqual(info["binary_sha256_scope"], "build-input")
+            self.assertEqual(info["binary_sha256"], package_release.digest(binary))
+            resources = app / "Contents/Resources"
+            self.assertEqual((resources / "mantash.icns").read_bytes(), (ROOT / "assets/wings/mantash.icns").read_bytes())
             self.assertIn(["/usr/bin/codesign", "--force", "--deep", "--sign", "-", str(app)],
                           [call.args[0] for call in run.call_args_list])
 
@@ -502,6 +506,7 @@ class ReleasePackageTests(unittest.TestCase):
                     basename = next(item[13:] for item in command if item.startswith("/DOutputBase="))
                     staged = Path(next(item[12:] for item in command if item.startswith("/DSourceDir=")))
                     self.assertEqual((staged / "mantash.exe").read_bytes(), binary.read_bytes())
+                    self.assertEqual((staged / "mantash.ico").read_bytes(), (ROOT / "assets/wings/mantash.ico").read_bytes())
                     info = json.loads((staged / "build-info.json").read_text())
                     self.assertEqual(info["version"], "1.2.3")
                     self.assertIn("Unsigned", info["signing"])

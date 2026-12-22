@@ -61,6 +61,10 @@ python3 -m unittest discover -s tests -p 'test_changelog.py'
 
 ## 正式产物
 
+macOS 与 Windows 均从根工程的 [src/main.rs](../src/main.rs) 构建原生桌面程序 `mantash`，使用默认 `desktop` 特性。应用包采用[双翼图标](design.md#品牌资源)：macOS 使用 `assets/wings/mantash.icns`，Windows 的 EXE 和安装器共用 `assets/wings/mantash.ico`。
+
+macOS 包内 `build-info.json` 的 `binary_sha256_scope=build-input` 表示摘要对应打包前由 Cargo 构建的可执行文件；打包时的 ad-hoc 签名会改写可执行文件，所以签名后用 `codesign --verify --deep --strict` 验收，分发镜像另用同名 `.sha256` 校验。
+
 正式安装包面向 macOS 和 Windows，不提供便携 ZIP。每个安装包附一个同名 `.sha256`：
 
 | 目标 | 文件名 |

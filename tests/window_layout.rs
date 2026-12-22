@@ -89,3 +89,38 @@ fn invalid_inputs_and_missing_restore_are_rejected() {
     }
     assert!(target(Command::Restore, area, area, None).is_err());
 }
+
+#[test]
+fn fractional_dpi_never_rounds_past_the_work_area_or_reverses_restore_limits() {
+    for scale in [1.25, 1.5, 1.75, 2.] {
+        let area = rect(-910.33, 15.75, 1366. / scale, 728. / scale);
+        let saved = rect(10., -25., 1440., 900.);
+        for command in [
+            Command::Restore,
+            Command::Standard,
+            Command::Position {
+                position: Position::BottomRight,
+            },
+        ] {
+            let r = target(command, saved, area, Some(saved)).unwrap();
+            assert!(r.width <= area.width && r.height <= area.height);
+            assert!(r.x >= area.x && r.y >= area.y);
+            assert!(
+                r.x + r.width <= area.x + area.width + 0.001
+                    && r.y + r.height <= area.y + area.height + 0.001
+            );
+        }
+    }
+}
+
+#[test]
+fn windows_startup_fits_minimum_and_restored_frame_on_small_displays() {
+    for (w, h) in [(960., 540.), (1280., 720.), (1920., 1080.)] {
+        let (r, (mw, mh)) = mantash::window_layout::windows_startup(
+            rect(-100., -500., 1280., 800.),
+            rect(0., 0., w, h),
+        );
+        assert!(mw <= r.width && mh <= r.height && r.x >= 0. && r.y >= 0.);
+        assert!(r.x + r.width <= w && r.y + r.height <= h);
+    }
+}

@@ -15,7 +15,10 @@ def near(pixel, color):
 
 def usage_color(percent, night):
     """Expected continuous color at a measured percentage, independently checked against native pixels."""
-    green, blue, red = ((96, 200, 148), (124, 165, 239), (240, 132, 132)) if night else ((50, 168, 117), (75, 130, 227), (228, 97, 97))
+    if night:
+        green, blue, red = (98, 220, 180), (135, 181, 253), (255, 135, 151)
+    else:
+        green, blue, red = (8, 104, 70), (48, 94, 178), (179, 43, 74)
     if percent < 25:
         first, last, amount = green, blue, percent / 25
     elif percent > 85:
@@ -78,8 +81,7 @@ def check(image_path, state_path):
     scale = image.width / state["width"]
     assert abs(image.height / scale - state["height"]) < 1, "Image and layout dimensions differ"
     night = state["preferences"]["theme"] == "night"
-    accent = (162, 186, 255) if night else (59, 95, 192)
-    track = (51, 60, 75) if night else (225, 229, 235)
+    track = (48, 49, 62) if night else (221, 221, 234)
     tab = state["tabs"][state["active_tab"]]
     sample = tab["panes"][tab["active_pane"]]["monitor"]
     memory = sample["memory"]
@@ -108,9 +110,10 @@ def check(image_path, state_path):
                        round(network["y"] * scale),
                        round((network["x"] + network["width"] * .9) * scale),
                        round((network["y"] + network["height"]) * scale)))
-    curve_pixels = sum(near(pixel, accent) for pixel in crop.get_flattened_data())
+    received = (98, 220, 180) if night else (8, 104, 70)
+    sent = (135, 181, 253) if night else (48, 94, 178)
+    curve_pixels = sum(near(pixel, received) for pixel in crop.get_flattened_data())
     assert curve_pixels > 20 * scale, "Network plot has no painted receive curve"
-    sent = (139, 210, 187) if night else (39, 116, 103)
     sent_curve_pixels = sum(near(pixel, sent) for pixel in crop.get_flattened_data())
     assert sent_curve_pixels > 10 * scale, "Network plot has no painted upload curve"
     return {"image": str(image_path), "state": str(state_path), "meters": meters,

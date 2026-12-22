@@ -11,6 +11,8 @@
 
 `Cargo.toml` 的源码基准版本当前是 `1.1.10`，发布包版本以 tag 为准。应用版本、SQLite `user_version` 与连接 CSV 格式彼此独立。
 
+试用版本的 `hosts.sqlite3` 不会自动打开。仅在用户选择名称匹配的试用库后，以只读、禁 URI、禁跟随文件链接的方式读取 `hosts` 表中的名称、主机、端口、用户名，再走正常预览与去重确认（8 MB、最多 2048 行）。不继承来源 UUID、密码或指纹，不把其它数据库按 CSV 解析。临时快速连接不记忆密码，也不写入可恢复标签列表。
+
 ## SQLite、工作区与恢复
 
 `PRAGMA user_version=2` 是当前数据库格式标记。新空库直接初始化；已知格式 0/1 先校验，再通过 SQLite Backup API 在数据目录生成 `mantash-before-v2-<uuid>.sqlite3`，包含已提交 WAL，Unix 权限为 0600。备份成功后单一事务迁移历史并升代；备份或提交失败不修改旧库，保留备份。未知版本、未知结构、损坏记录和非法身份拒绝打开，原文件保留并明确进入仅本次运行模式。`records(kind,id,data)` 保存 profile、preferences、workspace、history_catalog 和 transfer 的 JSON，`trust(host,port,fingerprint)` 保存已确认指纹。

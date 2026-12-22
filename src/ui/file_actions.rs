@@ -3,7 +3,7 @@ use super::commits::AfterCommit;
 use super::*;
 use crate::{files, services::FileOperation};
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct FileSnapshot {
     pub owner: Owner,
     pub directory: String,
