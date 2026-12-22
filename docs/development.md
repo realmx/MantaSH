@@ -47,6 +47,10 @@ cargo build --locked
 
 文档检查器验证必需文件、仓库内链接和 Markdown 章节锚点，并检查许可证清单及界面文案键。修改该脚本时运行 `python3 -m unittest discover -s tests -p 'test_check_docs.py'`；CI 同时运行此测试与文档检查。
 
+[Checks](../.github/workflows/ci.yml) 在每次 `master` 推送和 PR 上运行 Linux 核心、文档及发布脚本测试。仅当[变更分类](../scripts/ci_scope.py)确认整次推送或 PR 合并结果只更新文档和预览图片时，才跳过 macOS 与 Windows 桌面任务。推送比较 `before` 与当前提交，PR 比较目标分支基点和 GitHub 生成的合并提交。两端路径均参与判断。空差异、基点缺失或不可达时仍执行桌面检查。
+
+CI 和[自动发版](release.md#触发与构建范围)共用纯文档路径规则，但发版从最近可达的发布标签开始比较。修改工作流后运行 `actionlint .github/workflows/*.yml` 以及 `python3 -m unittest discover -s tests -p 'test_release_*.py'`。
+
 更新日志生成器和提交前钩子的改动运行 `python3 -m unittest discover -s tests -p 'test_changelog.py'`。此测试在临时 Git 仓库中验证完整历史、合并、手写摘要保护、重复执行，以及钩子的随提交暂存、首次提交、浅克隆、指定路径提交、未暂存修改和跳过开关；不连接远端。钩子启用方式与完整规则见[更新日志维护规则](release.md#更新日志自动生成)。
 
 ## 按变更选择验证
@@ -208,7 +212,9 @@ Windows 标题栏空白拖动达到阈值后释放捕获并投递 `WM_SYSCOMMAND
 
 ## 依赖与本地补丁
 
-新增或升级依赖先核对功能必要性、平台支持、最低 Rust 版本和许可证，更新锁文件、[第三方说明](../THIRD_PARTY.md)及[许可清单](dependency-licenses.csv)。当前锁定的 SSH 客户端依赖是 `russh` 0.65.1，Windows 间接依赖 `pageant` 0.2.5；正式产品不启动 SSH 服务端或连接 Pageant 代理。
+新增或升级依赖先核对功能必要性、平台支持、最低 Rust 版本和许可证，更新锁文件、[第三方说明](../THIRD_PARTY.md)及[许可清单](dependency-licenses.csv)。当前锁定的 SSH 客户端依赖是 `russh` 0.66.2、`ssh-key` 0.7.1 和 `rsa` 0.10.0，Windows 间接依赖 `pageant` 0.2.5；正式产品不启动 SSH 服务端或连接 Pageant 代理。
+
+从 `russh` 0.66 起，关闭默认特性也会关闭多项协议支持。项目通过 `ring` 和显式特性保留既有 SSH 协商范围，仍只允许密码登录，主机身份检查不变。升级时先用 `cargo tree --locked -i rsa --target all` 检查依赖来源，再用 `cargo test --locked --no-default-features --test ssh_sftp` 验证回环连接、主机确认与文件操作。
 
 构建后可用 `cargo metadata --locked --all-features --format-version 1 > target/metadata.json` 导出依赖信息，再用 `python3 scripts/dependency_licenses.py target/metadata.json` 生成清单。生成规则见 [dependency_licenses.py](../scripts/dependency_licenses.py)。
 

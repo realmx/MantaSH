@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+import ci_scope
 import package_release
 import release_matrix
 import release_notes
@@ -92,6 +93,17 @@ class ReleaseVersionTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertFalse(release_version.documentation_only(docs + [path]))
 
+    def test_desktop_scope_requires_a_complete_documentation_only_diff(self):
+        with patch.object(ci_scope, "changed_paths_since") as diff:
+            for invalid in ("", "0" * 40, "HEAD~1", "--stat", "f" * 39):
+                self.assertFalse(ci_scope.docs_only(invalid, SHA))
+                self.assertFalse(ci_scope.docs_only(SHA, invalid))
+            diff.assert_not_called()
+            diff.return_value = []
+            self.assertFalse(ci_scope.docs_only("a" * 40, SHA))
+            diff.side_effect = subprocess.CalledProcessError(128, ["git", "diff"])
+            self.assertFalse(ci_scope.docs_only("a" * 40, SHA))
+
     def test_changed_paths_includes_deleted_rename_source_and_unusual_filenames(self):
         with patch.object(release_version.subprocess, "check_output", return_value=b"src/old.rs\0docs/new.md\0docs/name\nline.md\0") as changed:
             self.assertEqual(release_version.changed_paths_since("v1.0.10", SHA),
@@ -120,20 +132,27 @@ class ReleaseVersionTests(unittest.TestCase):
             git("tag", "v1.0.0")
             (repo / "docs").mkdir()
             (repo / "docs/user-guide.md").write_text("User guide\n")
-            (repo / "assets/screenshots").mkdir(parents=True)
-            (repo / "assets/screenshots/local-workspace.png").write_bytes(b"screenshot")
+            (repo / "assets/screenshots/en").mkdir(parents=True)
+            (repo / "assets/screenshots/en/local-workspace.png").write_bytes(b"screenshot")
             docs_commit = commit("documentation")
             self.assertFalse(release_version.release_relevant_changes("v1.0.0", docs_commit, repo))
+            self.assertTrue(ci_scope.docs_only(initial, docs_commit, repo))
             (repo / "README.md").write_text("Updated MantaSH\n")
             more_docs = commit("more documentation")
             self.assertFalse(release_version.release_relevant_changes("v1.0.0", more_docs, repo))
+            self.assertTrue(ci_scope.docs_only(initial, more_docs, repo))
             (repo / "src/main.rs").rename(repo / "docs/moved.md")
             source_change = commit("move source into docs")
             paths = release_version.changed_paths_since("v1.0.0", source_change, repo)
             self.assertIn("src/main.rs", paths)
             self.assertIn("docs/moved.md", paths)
             self.assertTrue(release_version.release_relevant_changes("v1.0.0", source_change, repo))
-            self.assertNotEqual(initial, source_change)
+            self.assertFalse(ci_scope.docs_only(initial, source_change, repo))
+            (repo / "README.md").write_text("Documentation after code change\n")
+            last = commit("docs on top of source changes")
+            self.assertTrue(ci_scope.docs_only(source_change, last, repo))
+            self.assertFalse(ci_scope.docs_only(more_docs, last, repo))
+
     @patch.object(release_version, "source_version", return_value="1.1.5")
     def test_documentation_push_skips_tag_until_release_relevant_change(self, _baseline):
         with TemporaryDirectory() as directory:

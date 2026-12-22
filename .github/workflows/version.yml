@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out pushed source and version tags
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           # Git tag pushes use this job's GITHUB_TOKEN; no separate release credential.
@@ -47,6 +47,7 @@ jobs:
           VERSION: ${{ steps.tag.outputs.version }}
         run: |
           for attempt in 1 2 3 4 5; do
+            echo "Dispatching release workflow (attempt $attempt/5)"
             if gh workflow run release.yml --ref "v${VERSION}" --field platform=all; then
               exit 0
             fi

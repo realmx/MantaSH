@@ -12,9 +12,21 @@ jobs:
   checks:
     name: Rust and documentation checks
     runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.scope.outputs.docs_only }}
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Classify the full push or pull request diff
+        id: scope
+        env:
+          # PR checkouts use the merge commit; pushes may contain multiple commits.
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python3 scripts/ci_scope.py >> "$GITHUB_OUTPUT"
 
       - name: Install Rust 1.89
         uses: dtolnay/rust-toolchain@1.89.0
@@ -43,13 +55,16 @@ jobs:
 
   desktop:
     name: Native desktop (${{ matrix.os }})
+    needs: checks
+    # A missing output or failed Linux job must not silently waive desktop coverage.
+    if: ${{ !cancelled() && needs.checks.outputs.docs_only != 'true' }}
     strategy:
       fail-fast: false
       matrix:
         os: [macos-15, windows-2022]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@1.89.0
       - uses: Swatinem/rust-cache@v2
       - name: Check native desktop and tests
@@ -64,6 +79,7 @@ jobs:
         run: rustup target add i686-pc-windows-msvc aarch64-pc-windows-msvc
       - name: Check ConPTY bindings for Windows x86 and ARM64
         if: runner.os == 'Windows'
+        shell: pwsh
         run: |
           cargo check --locked --target i686-pc-windows-msvc -p portable-pty
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

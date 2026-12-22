@@ -8,7 +8,7 @@ MantaSH 自有代码、品牌与文档使用 GPL-3.0-or-later，完整文本见 
 | GPUI Component / Assets | 输入、编辑、焦点与 Lucide 图标资源 | https://github.com/longbridge/gpui-component |
 | alacritty_terminal | ANSI 解析及终端网格 | https://github.com/alacritty/alacritty |
 | portable-pty | PTY / ConPTY | https://github.com/wezterm/wezterm |
-| russh / russh-sftp | SSH 和 SFTP | https://github.com/Eugeny/russh / https://github.com/AspectUnk/russh-sftp |
+| russh / russh-sftp | SSH 和 SFTP（含 ssh-key 与 rsa 间接依赖） | https://github.com/Eugeny/russh / https://github.com/AspectUnk/russh-sftp |
 | encoding_rs | 文本转码 | https://github.com/hsivonen/encoding_rs |
 | rusqlite / SQLite | 元数据存储 | https://github.com/rusqlite/rusqlite / https://sqlite.org |
 | RustCrypto aes-gcm | 本地凭据认证加密 | https://github.com/RustCrypto/AEADs |
